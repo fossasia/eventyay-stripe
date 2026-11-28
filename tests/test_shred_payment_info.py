@@ -24,6 +24,7 @@ def test_shredded_stripe_source_keeps_operational_fields():
     )
     assert source["id"] == "src_1"
     assert source["card"]["country"] == "US"
+    assert "last4" not in source and "last4" not in source["card"]
     assert "customer" not in source
     assert "exp_year" not in source["card"]
 
@@ -31,7 +32,7 @@ def test_shredded_stripe_source_keeps_operational_fields():
 def test_shredded_stripe_source_accepts_null_card():
     source = shredded_stripe_source({"id": "src_1", "type": "card", "card": None})
     assert source["id"] == "src_1"
-    assert source["card"] == {"brand": None, "country": None, "last4": None}
+    assert source["card"] == {"brand": None, "country": None}
 
 
 def test_shredded_stripe_payment_info_with_null_source():
@@ -84,7 +85,7 @@ def test_shredded_stripe_webhook_object_keeps_identifiers_and_masks_personal_dat
     assert shredded["id"] == "ch_1"
     assert shredded["object"] == "charge"
     assert shredded["status"] == "failed"
-    assert shredded["failure_message"] == "Your card was declined."
+    assert shredded["failure_message"] == "█"
     assert shredded["reason"] == "fraudulent"
     for key in ("amount", "receipt_email", "billing_details", "metadata"):
         assert shredded[key] == "\u2588"
@@ -93,4 +94,4 @@ def test_shredded_stripe_webhook_object_keeps_identifiers_and_masks_personal_dat
 
 def test_shredded_stripe_webhook_object_ignores_non_dicts():
     assert shredded_stripe_webhook_object(None) is None
-    assert shredded_stripe_webhook_object("ch_1") == "ch_1"
+    assert shredded_stripe_webhook_object("ch_1") is None

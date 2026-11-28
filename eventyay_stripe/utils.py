@@ -39,21 +39,23 @@ def shredded_stripe_source(source) -> dict | None:
         "id": source.get("id"),
         "type": source.get("type"),
         "brand": source.get("brand"),
-        "last4": source.get("last4"),
-        "bank_name": source.get("bank_name"),
-        "bank": source.get("bank"),
-        "bic": source.get("bic"),
         "card": {
             "brand": card_data.get("brand"),
             "country": card_data.get("country"),
-            "last4": card_data.get("last4"),
         },
     }
 
 
 def shredded_stripe_payment_info(payload: dict) -> dict:
     """Build a privacy-safe copy of stored Stripe payment info."""
+    if not isinstance(payload, dict):
+        return {"_shredded": True}
     new = {}
+    charge = payload.get("latest_charge")
+    if isinstance(charge, dict):
+        charge = charge.get("id")
+    if isinstance(charge, str) and charge.startswith("ch_"):
+        new["latest_charge"] = charge
     source = shredded_stripe_source(payload.get("source"))
     if source is not None:
         new["source"] = source
@@ -64,7 +66,7 @@ def shredded_stripe_payment_info(payload: dict) -> dict:
     return new
 
 
-WEBHOOK_OBJECT_KEPT_KEYS = frozenset({"reason", "status", "failure_message", "object", "id"})
+WEBHOOK_OBJECT_KEPT_KEYS = frozenset({"reason", "status", "object", "id"})
 
 
 def shredded_stripe_webhook_object(obj):
@@ -73,5 +75,5 @@ def shredded_stripe_webhook_object(obj):
     what happened to a payment. Billing details, card data and metadata all sit in the other keys.
     """
     if not isinstance(obj, dict):
-        return obj
+        return None
     return {key: value if key in WEBHOOK_OBJECT_KEPT_KEYS else "\u2588" for key, value in obj.items()}
