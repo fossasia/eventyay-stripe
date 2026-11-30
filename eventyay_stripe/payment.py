@@ -54,7 +54,12 @@ from .operational_log import (
     stripe_error_code,
 )
 from .tasks import get_stripe_account_key, stripe_verify_domain
-from .utils import shredded_stripe_payment_info, stripe_int_to_decimal, stripe_object_to_dict
+from .utils import (
+    shredded_stripe_payment_info,
+    shredded_stripe_webhook_object,
+    stripe_int_to_decimal,
+    stripe_object_to_dict,
+)
 from .validation_models import (
     LatestCharge,
     PaymentInfoData,
@@ -1067,26 +1072,21 @@ class StripeMethod(BasePaymentProvider):
             return str(url)
 
     def shred_payment_info(self, obj: OrderPayment):
-        if not obj.info:
-            return
-        d = json.loads(obj.info)
-        new = shredded_stripe_payment_info(d)
-        obj.info = json.dumps(new)
-        obj.save(update_fields=["info"])
+        if obj.info:
+            obj.info = json.dumps(shredded_stripe_payment_info(obj.info_data))
+            obj.save(update_fields=["info"])
 
-        for le in (
-            obj.order.all_logentries()
-            .filter(action_type="eventyay.plugins.stripe.event")
-            .exclude(data="", shredded=True)
-        ):
-            d = le.parsed_data
-            if "data" in d:
-                for k, v in list(d["data"]["object"].items()):
-                    if v not in ("reason", "status", "failure_message", "object", "id"):
-                        d["data"]["object"][k] = "█"
-                le.data = json.dumps(d)
-                le.shredded = True
-                le.save(update_fields=["data", "shredded"])
+        for entry in obj.order.all_logentries().filter(action_type="eventyay.plugins.stripe.event").exclude(data=""):
+            payload = entry.parsed_data
+            if not isinstance(payload, dict):
+                payload = {}
+            summary = {key: payload[key] for key in ("type", "id", "created") if key in payload}
+            data = payload.get("data")
+            if isinstance(data, dict) and "object" in data:
+                summary["data"] = {"object": shredded_stripe_webhook_object(data["object"])}
+            entry.data = json.dumps(summary)
+            entry.shredded = True
+            entry.save(update_fields=["data", "shredded"])
 
         log_operation(
             "payment.shred",
