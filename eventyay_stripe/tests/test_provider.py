@@ -415,3 +415,89 @@ def test_refund_declined_by_stripe_fails(env, monkeypatch):
     StripeCreditCard(event).execute_refund(refund)
     refund.refresh_from_db()
     assert refund.state == OrderRefund.REFUND_STATE_FAILED
+
+
+@pytest.mark.django_db
+def test_refund_updated_webhook_falls_back_to_payment_intent_and_paginates(env, monkeypatch):
+    from unittest import mock
+
+    from eventyay.base.models import OrderPayment
+    from eventyay.base.settings import GlobalSettingsObject
+
+    from eventyay_stripe.models import ReferencedStripeObject
+    from eventyay_stripe.views import webhook
+
+    event, order = env
+    gs = GlobalSettingsObject()
+    gs.settings.set("stripe_webhook_secret_key", "whsec_123")
+    gs.settings.set("payment_stripe_webhook_secret", "whsec_123")
+    gs.settings.set("payment_stripe_test_secret_key", "sk_test_123")
+    gs.settings.set("payment_stripe_connect_test_secret_key", "sk_test_123")
+
+    payment = order.payments.create(
+        state=OrderPayment.PAYMENT_STATE_CONFIRMED,
+        provider="stripe",
+        amount=order.total,
+        info=json.dumps({"id": "pi_ref_lookup"}),
+    )
+    refund = payment.refunds.create(
+        order=order,
+        state=OrderRefund.REFUND_STATE_TRANSIT,
+        source=OrderRefund.REFUND_SOURCE_ADMIN,
+        amount=order.total,
+        provider="stripe",
+        info=json.dumps({"id": "re_old_page"}),
+    )
+    ReferencedStripeObject.objects.create(
+        reference="pi_ref_lookup",
+        order=order,
+        payment=payment,
+    )
+
+    webhook_event = {
+        "id": "evt_ref_upd",
+        "object": "event",
+        "type": "refund.updated",
+        "data": {
+            "object": {
+                "id": "re_old_page",
+                "object": "refund",
+                "charge": "ch_not_saved_yet",
+                "payment_intent": "pi_ref_lookup",
+                "status": "succeeded",
+            }
+        },
+    }
+    charge_obj = {
+        "id": "ch_not_saved_yet",
+        "status": "succeeded",
+        "amount": 1337,
+        "amount_refunded": 1337,
+        "metadata": {"event": str(event.pk), "order": str(order.pk)},
+        "dispute": None,
+        "refunds": {
+            "total_count": 11,
+            "has_more": True,
+            "data": [{"id": "re_recent", "amount": 100, "status": "succeeded"}],
+        },
+    }
+    refund_list_mock = mock.Mock()
+    refund_list_mock.auto_paging_iter.return_value = [
+        {"id": "re_recent", "amount": 100, "status": "succeeded"},
+        {"id": "re_old_page", "amount": 1337, "status": "succeeded"},
+    ]
+
+    request = RequestFactory().post("/_stripe/webhook/", data=json.dumps(webhook_event), content_type="application/json")
+    request.META["HTTP_STRIPE_SIGNATURE"] = "sig_test"
+
+    with (
+        mock.patch("stripe.Webhook.construct_event", return_value=webhook_event),
+        mock.patch("stripe.Charge.retrieve", return_value=charge_obj),
+        mock.patch("stripe.Refund.list", return_value=refund_list_mock) as list_mock,
+    ):
+        response = webhook(request)
+
+    assert response.status_code == 200
+    list_mock.assert_called_once()
+    refund.refresh_from_db()
+    assert refund.state == OrderRefund.REFUND_STATE_DONE

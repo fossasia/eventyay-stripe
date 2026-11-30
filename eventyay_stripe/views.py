@@ -208,7 +208,7 @@ def webhook(request, *args, **kwargs):
     elif obj_type == "refund":
         func = charge_webhook
         objid = obj["charge"]
-        lookup_ids = [objid]
+        lookup_ids = [objid, obj.get("payment_intent")]
     elif obj_type == "dispute":
         func = charge_webhook
         objid = obj["charge"]
@@ -348,7 +348,12 @@ def charge_webhook(event, event_json, charge_id, rso):
         if has_refunds:
             known_refunds = [r.info_data.get("id") for r in payment.refunds.all()]
             migrated_refund_amounts = [r.amount for r in payment.refunds.all() if not r.info_data.get("id")]
-            for r in charge["refunds"]["data"]:
+            refunds_iter = (
+                stripe.Refund.list(charge=charge["id"], limit=100, **prov.api_config).auto_paging_iter()
+                if charge["refunds"].get("has_more")
+                else charge["refunds"]["data"]
+            )
+            for r in refunds_iter:
                 known = payment.refunds.filter(state=OrderRefund.REFUND_STATE_TRANSIT)
                 for local in known:
                     if local.info_data.get("id") == r["id"]:
