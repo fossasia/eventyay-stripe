@@ -1057,8 +1057,12 @@ class StripeMethod(BasePaymentProvider):
             raise PaymentException(_("Stripe returned an error")) from err
         else:
             refund.info = str(r)
-            if r.status in ("succeeded", "pending"):
+            if r.status == "succeeded":
                 refund.done()
+            elif r.status == "pending":
+                # Stripe has accepted the refund but not paid it out yet; the refund.updated webhook completes it.
+                refund.state = OrderRefund.REFUND_STATE_TRANSIT
+                refund.save()
             elif r.status in ("failed", "canceled"):
                 refund.state = OrderRefund.REFUND_STATE_FAILED
                 refund.execution_date = now()

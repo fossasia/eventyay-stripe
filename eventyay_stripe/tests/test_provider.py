@@ -383,3 +383,35 @@ def test_refund_unavailable(env, factory, monkeypatch):
         prov.execute_refund(refund)
     refund.refresh_from_db()
     assert refund.state != OrderRefund.REFUND_STATE_DONE
+
+
+def _paid_refund(order, monkeypatch, status):
+    def refund_create(**kwargs):
+        r = Object()
+        r.id = "re_foo"
+        r.status = status
+        return r
+
+    monkeypatch.setattr("stripe.Refund.create", refund_create)
+    order.status = Order.STATUS_PAID
+    p = order.payments.create(provider="stripe_cc", amount=order.total, info=json.dumps({"id": "ch_123345345"}))
+    order.save()
+    return order.refunds.create(provider="stripe_cc", amount=order.total, payment=p)
+
+
+@pytest.mark.django_db
+def test_refund_pending_stays_in_transit(env, monkeypatch):
+    event, order = env
+    refund = _paid_refund(order, monkeypatch, "pending")
+    StripeCreditCard(event).execute_refund(refund)
+    refund.refresh_from_db()
+    assert refund.state == OrderRefund.REFUND_STATE_TRANSIT
+
+
+@pytest.mark.django_db
+def test_refund_declined_by_stripe_fails(env, monkeypatch):
+    event, order = env
+    refund = _paid_refund(order, monkeypatch, "failed")
+    StripeCreditCard(event).execute_refund(refund)
+    refund.refresh_from_db()
+    assert refund.state == OrderRefund.REFUND_STATE_FAILED

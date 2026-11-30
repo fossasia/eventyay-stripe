@@ -13,6 +13,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.utils.functional import cached_property
+from django.utils.timezone import now
 from django.utils.translation import gettext_lazy as _
 from django.views import View
 from django.views.decorators.clickjacking import xframe_options_exempt
@@ -20,7 +21,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from django.views.generic import TemplateView
 from django_scopes import scopes_disabled
-from eventyay.base.models import Event, Order, OrderPayment, Organizer, Quota
+from eventyay.base.models import Event, Order, OrderPayment, OrderRefund, Organizer, Quota
 from eventyay.base.payment import PaymentException
 from eventyay.base.services.locking import LockTimeoutException
 from eventyay.base.settings import GlobalSettingsObject
@@ -204,6 +205,10 @@ def webhook(request, *args, **kwargs):
         func = charge_webhook
         objid = obj["id"]
         lookup_ids = [objid, (obj.get("source") or {}).get("id")]
+    elif obj_type == "refund":
+        func = charge_webhook
+        objid = obj["charge"]
+        lookup_ids = [objid]
     elif obj_type == "dispute":
         func = charge_webhook
         objid = obj["charge"]
@@ -344,6 +349,15 @@ def charge_webhook(event, event_json, charge_id, rso):
             known_refunds = [r.info_data.get("id") for r in payment.refunds.all()]
             migrated_refund_amounts = [r.amount for r in payment.refunds.all() if not r.info_data.get("id")]
             for r in charge["refunds"]["data"]:
+                known = payment.refunds.filter(state=OrderRefund.REFUND_STATE_TRANSIT)
+                for local in known:
+                    if local.info_data.get("id") == r["id"]:
+                        if r["status"] == "succeeded":
+                            local.done()
+                        elif r["status"] in ("failed", "canceled"):
+                            local.state = OrderRefund.REFUND_STATE_FAILED
+                            local.execution_date = now()
+                            local.save()
                 a = prov._amount_to_decimal(r["amount"])
                 if r["status"] in ("failed", "canceled"):
                     continue
