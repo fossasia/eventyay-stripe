@@ -13,6 +13,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.utils.functional import cached_property
+from django.utils.timezone import now
 from django.utils.translation import gettext_lazy as _
 from django.views import View
 from django.views.decorators.clickjacking import xframe_options_exempt
@@ -20,7 +21,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from django.views.generic import TemplateView
 from django_scopes import scopes_disabled
-from eventyay.base.models import Event, Order, OrderPayment, Organizer, Quota
+from eventyay.base.models import Event, Order, OrderPayment, OrderRefund, Organizer, Quota
 from eventyay.base.payment import PaymentException
 from eventyay.base.services.locking import LockTimeoutException
 from eventyay.base.settings import GlobalSettingsObject
@@ -204,6 +205,12 @@ def webhook(request, *args, **kwargs):
         func = charge_webhook
         objid = obj["id"]
         lookup_ids = [objid, (obj.get("source") or {}).get("id")]
+    elif obj_type == "refund":
+        func = charge_webhook
+        objid = obj.get("charge")
+        if not objid:
+            return HttpResponse("Unable to detect event", status=HTTPStatus.OK)
+        lookup_ids = [objid, obj.get("payment_intent")]
     elif obj_type == "dispute":
         func = charge_webhook
         objid = obj["charge"]
@@ -343,7 +350,28 @@ def charge_webhook(event, event_json, charge_id, rso):
         if has_refunds:
             known_refunds = [r.info_data.get("id") for r in payment.refunds.all()]
             migrated_refund_amounts = [r.amount for r in payment.refunds.all() if not r.info_data.get("id")]
-            for r in charge["refunds"]["data"]:
+            transit_refunds = {
+                local.info_data.get("id"): local
+                for local in payment.refunds.filter(state=OrderRefund.REFUND_STATE_TRANSIT)
+                if local.info_data.get("id")
+            }
+            refunds_iter = (
+                stripe.Refund.list(charge=charge["id"], limit=100, **prov.api_config).auto_paging_iter()
+                if charge["refunds"].get("has_more")
+                else charge["refunds"]["data"]
+            )
+            for r in refunds_iter:
+                if local := transit_refunds.pop(r["id"], None):
+                    if r["status"] == "succeeded":
+                        local.done()
+                    elif r["status"] in ("failed", "canceled"):
+                        local.state = OrderRefund.REFUND_STATE_FAILED
+                        local.execution_date = now()
+                        local.save()
+                        payment.order.log_action(
+                            "eventyay.event.order.refund.failed",
+                            {"local_id": local.local_id, "provider": local.provider},
+                        )
                 a = prov._amount_to_decimal(r["amount"])
                 if r["status"] in ("failed", "canceled"):
                     continue
@@ -353,7 +381,24 @@ def charge_webhook(event, event_json, charge_id, rso):
                     continue
 
                 if r["id"] not in known_refunds:
-                    payment.create_external_refund(amount=a, info=str(r))
+                    refund_info = json.dumps(stripe_object_to_dict(r))
+                    if r["status"] == "pending":
+                        ref = payment.order.refunds.create(
+                            state=OrderRefund.REFUND_STATE_TRANSIT,
+                            source=OrderRefund.REFUND_SOURCE_EXTERNAL,
+                            amount=a,
+                            order=payment.order,
+                            payment=payment,
+                            provider=payment.provider,
+                            info=refund_info,
+                        )
+                        payment.order.log_action(
+                            "eventyay.event.order.refund.created.externally",
+                            {"local_id": ref.local_id, "provider": ref.provider},
+                        )
+                    else:
+                        payment.create_external_refund(amount=a, info=refund_info)
+                    known_refunds.append(r["id"])
             if charge["dispute"]:
                 if charge["dispute"]["status"] != "won" and charge["dispute"]["id"] not in known_refunds:
                     a = prov._amount_to_decimal(charge["dispute"]["amount"])

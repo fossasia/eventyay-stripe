@@ -74,6 +74,7 @@ You can also refer to the [Stripe documentation](https://docs.stripe.com/webhook
         - `charge.succeeded`
         - `charge.failed`
         - `charge.refunded`
+        - `refund.updated`
         - `charge.updated`
         - `charge.dispute.created`
         - `charge.dispute.updated`
