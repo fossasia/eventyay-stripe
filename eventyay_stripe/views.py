@@ -350,9 +350,13 @@ def charge_webhook(event, event_json, charge_id, rso):
         if has_refunds:
             known_refunds = [r.info_data.get("id") for r in payment.refunds.all()]
             migrated_refund_amounts = [r.amount for r in payment.refunds.all() if not r.info_data.get("id")]
-            transit_refunds = {
+            # Done refunds are tracked as well: Stripe may report a refund as succeeded and fail it later
+            # (e.g. a card that rejects the credit), which only arrives through a refund update webhook.
+            tracked_refunds = {
                 local.info_data.get("id"): local
-                for local in payment.refunds.filter(state=OrderRefund.REFUND_STATE_TRANSIT)
+                for local in payment.refunds.filter(
+                    state__in=(OrderRefund.REFUND_STATE_TRANSIT, OrderRefund.REFUND_STATE_DONE)
+                )
                 if local.info_data.get("id")
             }
             refunds_iter = (
@@ -361,13 +365,22 @@ def charge_webhook(event, event_json, charge_id, rso):
                 else charge["refunds"]["data"]
             )
             for r in refunds_iter:
-                if local := transit_refunds.pop(r["id"], None):
-                    if r["status"] == "succeeded":
+                if local := tracked_refunds.pop(r["id"], None):
+                    if r["status"] == "succeeded" and local.state == OrderRefund.REFUND_STATE_TRANSIT:
                         local.done()
                     elif r["status"] in ("failed", "canceled"):
+                        was_done = local.state == OrderRefund.REFUND_STATE_DONE
                         local.state = OrderRefund.REFUND_STATE_FAILED
                         local.execution_date = now()
                         local.save()
+                        if (
+                            was_done
+                            and payment.state == OrderPayment.PAYMENT_STATE_REFUNDED
+                            and payment.refunded_amount < payment.amount
+                        ):
+                            # The failed refund no longer covers the payment, so the money is still with us.
+                            payment.state = OrderPayment.PAYMENT_STATE_CONFIRMED
+                            payment.save(update_fields=["state"])
                         payment.order.log_action(
                             "eventyay.event.order.refund.failed",
                             {"local_id": local.local_id, "provider": local.provider},

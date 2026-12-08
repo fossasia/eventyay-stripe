@@ -587,6 +587,83 @@ def test_refund_updated_webhook_transitions_pending_to_failed(env, terminal_stat
 
 
 @pytest.mark.django_db
+def test_refund_updated_webhook_fails_refund_reported_succeeded_earlier(env):
+    # Stripe test card 4000 0000 0000 5126: the refund is created as succeeded and fails asynchronously.
+    event, order = env
+    _configure_stripe_webhook_settings()
+    payment = order.payments.create(
+        state=OrderPayment.PAYMENT_STATE_CONFIRMED,
+        provider="stripe",
+        amount=order.total,
+        info=json.dumps({"id": "ch_async_fail"}),
+    )
+    ReferencedStripeObject.objects.create(reference="ch_async_fail", order=order, payment=payment)
+    refund = payment.refunds.create(
+        order=order,
+        state=OrderRefund.REFUND_STATE_CREATED,
+        source=OrderRefund.REFUND_SOURCE_ADMIN,
+        amount=order.total,
+        provider="stripe",
+    )
+    with mock.patch(
+        "stripe.Refund.create",
+        return_value=stripe.Refund.construct_from({"id": "re_async_fail", "status": "succeeded"}, "sk_test_123"),
+    ):
+        StripeCreditCard(event).execute_refund(refund)
+    refund.refresh_from_db()
+    payment.refresh_from_db()
+    assert refund.state == OrderRefund.REFUND_STATE_DONE
+    assert payment.state == OrderPayment.PAYMENT_STATE_REFUNDED
+
+    webhook_event = {
+        "id": "evt_async_fail",
+        "object": "event",
+        "type": "charge.refund.updated",
+        "data": {
+            "object": {
+                "id": "re_async_fail",
+                "object": "refund",
+                "charge": "ch_async_fail",
+                "status": "failed",
+            }
+        },
+    }
+    charge_obj = {
+        "id": "ch_async_fail",
+        "status": "succeeded",
+        "amount": 1337,
+        "amount_refunded": 0,
+        "metadata": {"event": str(event.pk), "order": str(order.pk)},
+        "dispute": None,
+        "refunds": {
+            "total_count": 1,
+            "has_more": False,
+            "data": [{"id": "re_async_fail", "amount": 1337, "status": "failed"}],
+        },
+    }
+    request = RequestFactory().post(
+        "/_stripe/webhook/",
+        data=json.dumps(webhook_event),
+        content_type="application/json",
+    )
+    request.META["HTTP_STRIPE_SIGNATURE"] = "sig_test"
+
+    with (
+        mock.patch("stripe.Webhook.construct_event", return_value=webhook_event),
+        mock.patch("stripe.Charge.retrieve", return_value=charge_obj),
+    ):
+        response = webhook(request)
+
+    assert response.status_code == 200
+    refund.refresh_from_db()
+    payment.refresh_from_db()
+    assert refund.state == OrderRefund.REFUND_STATE_FAILED
+    assert payment.state == OrderPayment.PAYMENT_STATE_CONFIRMED
+    assert order.payment_refund_sum == order.total
+    assert order.all_logentries().filter(action_type="eventyay.event.order.refund.failed").exists()
+
+
+@pytest.mark.django_db
 def test_refund_updated_webhook_missing_reference_returns_ok(env):
     _configure_stripe_webhook_settings()
     webhook_event = {
