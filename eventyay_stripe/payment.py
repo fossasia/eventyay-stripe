@@ -62,6 +62,26 @@ from .validation_models import (
 
 logger = logging.getLogger(__name__)
 
+# Stripe API 2026-09-30 (endive) rejects ``payment_method_types`` on PaymentIntent
+# create/update/confirm (HTTP 400 ``payment_method_types_no_longer_supported``).
+PAYMENT_METHOD_TYPES_REMOVED_IN_API_VERSION = "2026-09-30"
+
+
+def payment_method_types_params(method):
+    """Return the ``payment_method_types`` argument for PaymentIntent creation.
+
+    Older API versions need it to restrict the intent to ``method``. Newer ones
+    reject it; there the supplied ``payment_method`` already pins the type.
+    """
+    version = stripe.api_version or getattr(
+        getattr(getattr(stripe, "_api_version", None), "_ApiVersion", None),
+        "CURRENT",
+        "",
+    )
+    if version and version[:10] >= PAYMENT_METHOD_TYPES_REMOVED_IN_API_VERSION:
+        return {}
+    return {"payment_method_types": [method]}
+
 
 def _uses_stripe_connect(event_settings) -> bool:
     return bool(event_settings.connect_client_id and event_settings.connect_user_id)
@@ -533,7 +553,7 @@ class PaymentIntentFactory:
             "amount": self._get_amount(event, payment),
             "currency": event.currency.lower(),
             "payment_method": payment_method_id,
-            "payment_method_types": [method],
+            **payment_method_types_params(method),
             "confirmation_method": confirmation_method,
             "confirm": True,
             "description": f"{event.slug.upper()}-{payment.order.code}",
@@ -810,7 +830,7 @@ class StripeMethod(BasePaymentProvider):
                 amount=self._get_amount(payment),
                 currency=self.event.currency.lower(),
                 payment_method=payment_method_id,
-                payment_method_types=[self.method],
+                **payment_method_types_params(self.method),
                 confirmation_method=self.confirmation_method,
                 confirm=True,
                 description=f"{self.event.slug.upper()}-{payment.order.code}",
