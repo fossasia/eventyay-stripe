@@ -422,7 +422,8 @@ def test_refund_declined_by_stripe_fails(env, monkeypatch):
 
 
 @pytest.mark.django_db
-def test_refund_updated_webhook_falls_back_to_payment_intent_and_paginates(env, monkeypatch):
+@pytest.mark.parametrize("as_stripe_object", [False, True])
+def test_refund_updated_webhook_falls_back_to_payment_intent_and_paginates(env, monkeypatch, as_stripe_object):
     event, order = env
     gs = GlobalSettingsObject()
     gs.settings.set("stripe_webhook_secret_key", "whsec_123")
@@ -477,6 +478,9 @@ def test_refund_updated_webhook_falls_back_to_payment_intent_and_paginates(env, 
             "data": [{"id": "re_recent", "amount": 100, "status": "succeeded"}],
         },
     }
+    if as_stripe_object:
+        # stripe-python 15+ returns StripeObjects that are no longer dicts.
+        charge_obj = stripe.Charge.construct_from(charge_obj, "sk_test_123")
     refund_list_mock = mock.Mock()
     refund_list_mock.auto_paging_iter.return_value = [
         {"id": "re_recent", "amount": 100, "status": "succeeded"},

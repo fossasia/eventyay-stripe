@@ -361,7 +361,7 @@ def charge_webhook(event, event_json, charge_id, rso):
             }
             refunds_iter = (
                 stripe.Refund.list(charge=charge["id"], limit=100, **prov.api_config).auto_paging_iter()
-                if charge["refunds"].get("has_more")
+                if stripe_object_to_dict(charge["refunds"]).get("has_more")
                 else charge["refunds"]["data"]
             )
             for r in refunds_iter:
