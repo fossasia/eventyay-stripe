@@ -785,3 +785,53 @@ def test_external_pending_refund_stays_in_transit_until_failed(env):
     assert payment.refunds.count() == 1
     refund.refresh_from_db()
     assert refund.state == OrderRefund.REFUND_STATE_FAILED
+
+
+@pytest.mark.parametrize(
+    "api_version,expected",
+    [
+        ("2024-11-20.acacia", {"payment_method_types": ["card"]}),
+        ("2026-09-29.endive", {"payment_method_types": ["card"]}),
+        ("2026-09-30.endive", {}),
+        ("2026-11-18.endive", {}),
+    ],
+)
+def test_payment_method_types_params_depends_on_api_version(monkeypatch, api_version, expected):
+    from eventyay_stripe.payment import payment_method_types_params
+
+    monkeypatch.setattr("stripe.api_version", api_version)
+    assert payment_method_types_params("card") == expected
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("api_version,sent", [("2024-11-20.acacia", True), ("2026-11-18.endive", False)])
+def test_payment_intent_create_sends_payment_method_types_only_when_supported(env, monkeypatch, api_version, sent):
+    event, order = env
+    payment = order.payments.create(provider="stripe_cc", amount=order.total)
+    prov = StripeCreditCard(event)
+    captured = {}
+
+    def paymentintent_create(**kwargs):
+        captured.update(kwargs)
+        return MockedPaymentintent()
+
+    monkeypatch.setattr("stripe.PaymentIntent.create", paymentintent_create)
+    monkeypatch.setattr("stripe.api_version", api_version)
+    monkeypatch.setattr(
+        "eventyay_stripe.payment.build_absolute_uri",
+        lambda *args, **kwargs: "https://example.test/stripe/return",
+    )
+
+    prov.intent_factory.create_payment_intent(
+        payment=payment,
+        event=event,
+        payment_method_id="pm_test",
+        method="card",
+        confirmation_method="manual",
+        idempotency_key_seed="seed",
+        kwargs=prov.api_config,
+    )
+
+    assert ("payment_method_types" in captured) is sent
+    assert captured["confirmation_method"] == "manual"
+    assert captured["return_url"] == "https://example.test/stripe/return"
