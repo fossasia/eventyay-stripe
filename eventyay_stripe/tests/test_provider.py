@@ -112,7 +112,6 @@ def test_perform_success(env, factory, monkeypatch):
     prov = StripeCreditCard(event)
     prov._init_api()
 
-    assert stripe.api_version == "2024-11-20.acacia"
     app_name = getattr(stripe.app_info, "name", None)
     if app_name is None and isinstance(stripe.app_info, dict):
         app_name = stripe.app_info.get("name")
@@ -128,6 +127,22 @@ def test_perform_success(env, factory, monkeypatch):
     prov.execute_payment(req, payment)
     order.refresh_from_db()
     assert order.status == Order.STATUS_PAID
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("configured_version", [None, "2026-09-30.endive"])
+def test_stripe_provider_api_version(env, settings, monkeypatch, configured_version):
+    event, _ = env
+    monkeypatch.setattr(stripe, "api_version", None)
+    if configured_version is None:
+        if hasattr(settings, "STRIPE_API_VERSION"):
+            del settings.STRIPE_API_VERSION
+    else:
+        settings.STRIPE_API_VERSION = configured_version
+
+    StripeCreditCard(event)._init_api()
+
+    assert stripe.api_version == (configured_version or "2024-11-20.acacia")
 
 
 @pytest.mark.django_db
