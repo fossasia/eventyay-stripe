@@ -16,9 +16,10 @@
    to the core order/payment. SCA and return views use order secrets and payment
    identity; do not reduce these checks to a user-controlled order code.
 
-The repository currently pins `stripe==11.3.*` and `_init_api` sets
-`2024-11-20.acacia`. These describe current code, not a recommendation to use that
-version in a new integration. API/SDK upgrades need their own compatibility work.
+The Stripe SDK and API versions are configured independently. `_init_api` uses
+core's `STRIPE_API_VERSION` setting when available and falls back to
+`2024-11-20.acacia` on older core releases. Core exposes the setting through
+`EVY_STRIPE_API_VERSION`. Webhook payload versions are configured in Stripe.
 
 ## Webhook processing
 
