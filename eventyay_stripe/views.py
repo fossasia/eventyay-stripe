@@ -3,11 +3,13 @@ import json
 import logging
 import re
 import urllib.parse
+from functools import wraps
 from http import HTTPStatus
 
 import stripe
 from django.contrib import messages
 from django.core import signing
+from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.http import Http404, HttpResponse, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
@@ -210,9 +212,18 @@ def oauth_return(request, *args, **kwargs):
             else:
                 event.settings.payment_stripe_publishable_test_key = event.settings.payment_stripe_publishable_key
 
-            if request.session.get("payment_stripe_oauth_enable", False):
+            enabled_plugin = bool(request.session.get("payment_stripe_oauth_enable", False))
+            if enabled_plugin:
                 event.settings.payment_stripe__enabled = True
                 del request.session["payment_stripe_oauth_enable"]
+                log_structured(
+                    logger,
+                    logging.INFO,
+                    "stripe.plugin.enabled",
+                    event_id=event.pk,
+                    enabled=True,
+                    source="oauth_connect",
+                )
 
             log_structured(
                 logger,
@@ -222,6 +233,7 @@ def oauth_return(request, *args, **kwargs):
                 livemode=bool(data.get("livemode")),
                 connect_user_id=data.get("stripe_user_id"),
                 merchant_country=account.get("country"),
+                enabled=enabled_plugin,
             )
             domain = get_domain_for_event(event)
             log_structured(
@@ -570,11 +582,20 @@ def charge_webhook(event, event_json, charge_id, rso):
                 )
                 if local.info_data.get("id")
             }
-            refunds_iter = (
-                stripe.Refund.list(charge=charge["id"], limit=100, **prov.api_config).auto_paging_iter()
-                if stripe_object_to_dict(charge["refunds"]).get("has_more")
-                else charge["refunds"]["data"]
-            )
+            if stripe_object_to_dict(charge["refunds"]).get("has_more"):
+                with log_stripe_api_call(
+                    logger,
+                    "refund.list",
+                    event_id=event.pk,
+                    order_code=order.code,
+                    payment_id=payment.pk,
+                    stripe_object_id=charge["id"],
+                ):
+                    refunds_iter = list(
+                        stripe.Refund.list(charge=charge["id"], limit=100, **prov.api_config).auto_paging_iter()
+                    )
+            else:
+                refunds_iter = charge["refunds"]["data"]
             for r in refunds_iter:
                 if local := tracked_refunds.pop(r["id"], None):
                     if r["status"] == "succeeded" and local.state == OrderRefund.REFUND_STATE_TRANSIT:
@@ -843,6 +864,41 @@ def paymentintent_webhook(event, event_json, paymentintent_id, rso):
     return HttpResponse(status=HTTPStatus.OK)
 
 
+def _log_permission_denied(resource: str, permission: str):
+    def decorator(view_func):
+        @wraps(view_func)
+        def wrapped(request, *args, **kwargs):
+            try:
+                response = view_func(request, *args, **kwargs)
+            except PermissionDenied:
+                log_structured(
+                    logger,
+                    logging.WARNING,
+                    "stripe.permission.denied",
+                    event_id=getattr(getattr(request, "event", None), "pk", None),
+                    resource=resource,
+                    permission=permission,
+                    outcome="permission_denied",
+                )
+                raise
+            if getattr(response, "status_code", None) == HTTPStatus.FORBIDDEN:
+                log_structured(
+                    logger,
+                    logging.WARNING,
+                    "stripe.permission.denied",
+                    event_id=getattr(getattr(request, "event", None), "pk", None),
+                    resource=resource,
+                    permission=permission,
+                    outcome="permission_denied",
+                )
+            return response
+
+        return wrapped
+
+    return decorator
+
+
+@_log_permission_denied("stripe_oauth_disconnect", "can_change_event_settings")
 @event_permission_required("can_change_event_settings")
 def oauth_disconnect(request, **kwargs):
     if request.method != "POST":
@@ -858,9 +914,18 @@ def oauth_disconnect(request, **kwargs):
     log_structured(
         logger,
         logging.INFO,
+        "stripe.plugin.disabled",
+        event_id=request.event.pk,
+        enabled=False,
+        source="oauth_disconnect",
+    )
+    log_structured(
+        logger,
+        logging.INFO,
         "stripe.oauth.disconnected",
         event_id=request.event.pk,
         organizer_slug=request.event.organizer.slug,
+        enabled=False,
     )
     messages.success(request, _("Your Stripe account has been disconnected."))
 
