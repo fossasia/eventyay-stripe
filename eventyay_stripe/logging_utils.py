@@ -4,6 +4,7 @@ import time
 from contextlib import contextmanager
 
 REDACTED = "[REDACTED]"
+_MAX_FREE_TEXT_LEN = 512
 
 _SENSITIVE_KEY_TOKENS = frozenset(
     {
@@ -45,13 +46,18 @@ _SENSITIVE_KEY_TOKENS = frozenset(
     }
 )
 
-_STRIPE_SECRET_RE = re.compile(r"\b(?:sk|rk|whsec)_(?:live|test)_[A-Za-z0-9]+\b")
+_STRIPE_SECRET_RE = re.compile(
+    r"\b(?:(?:sk|rk)_(?:live|test)_[A-Za-z0-9]+|whsec_[A-Za-z0-9_]+|[A-Za-z0-9]+_[A-Za-z0-9]+_secret_[A-Za-z0-9]+)\b"
+)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _is_sensitive_key(key: str) -> bool:
     normalized = key.lower()
     if normalized in _SENSITIVE_KEY_TOKENS:
+        return True
+    if "name" in normalized.split("_"):
         return True
     return any(
         token in normalized
@@ -72,13 +78,30 @@ def _is_sensitive_key(key: str) -> bool:
     )
 
 
+def _clean_control_chars(text: str) -> str:
+    return _CONTROL_CHARS_RE.sub(" ", text)
+
+
 def redact_text(value: str) -> str:
-    """Redact Stripe secret keys and email addresses from free-form text."""
-    if not isinstance(value, str):
-        return str(value)
-    redacted = _STRIPE_SECRET_RE.sub("[REDACTED_KEY]", value)
-    redacted = _EMAIL_RE.sub("[REDACTED_EMAIL]", redacted)
+    """Redact Stripe secret keys, client secrets, and email addresses from free-form text."""
+    text = value if isinstance(value, str) else str(value)
+    if len(text) > _MAX_FREE_TEXT_LEN:
+        text = text[:_MAX_FREE_TEXT_LEN] + "..."
+    text = _clean_control_chars(text)
+    redacted = _STRIPE_SECRET_RE.sub("[REDACTED_KEY]", text)
+    if "@" in redacted:
+        redacted = _EMAIL_RE.sub("[REDACTED_EMAIL]", redacted)
     return redacted
+
+
+def _sanitize_value(value: object) -> object:
+    if isinstance(value, dict):
+        return sanitize_log_fields({str(k): v for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_value(item) for item in value]
+    if isinstance(value, (bool, int, float)):
+        return value
+    return redact_text(str(value))
 
 
 def sanitize_log_fields(fields: dict[str, object]) -> dict[str, object]:
@@ -89,12 +112,8 @@ def sanitize_log_fields(fields: dict[str, object]) -> dict[str, object]:
             continue
         if _is_sensitive_key(key):
             sanitized[key] = REDACTED
-        elif isinstance(value, str):
-            sanitized[key] = redact_text(value)
-        elif isinstance(value, (bool, int, float)):
-            sanitized[key] = value
         else:
-            sanitized[key] = redact_text(str(value))
+            sanitized[key] = _sanitize_value(value)
     return sanitized
 
 
@@ -103,9 +122,9 @@ def _format_value(value: object) -> str:
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
-    text = str(value).replace("\n", " ").replace("\r", " ")
-    if not text or any(ch.isspace() or ch == "=" or ch == '"' for ch in text):
-        escaped = text.replace('"', '\\"')
+    text = _clean_control_chars(str(value))
+    if not text or any(ch.isspace() or ch in ("=", '"', "\\") for ch in text):
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'
     return text
 
@@ -172,6 +191,7 @@ def log_stripe_api_call(
     except Exception as exc:
         duration_ms = round((time.monotonic() - start) * 1000, 2)
         error_fields = extract_safe_stripe_error(exc)
+        merged_fields = {**context_fields, **error_fields}
         log_structured(
             logger,
             logging.ERROR,
@@ -179,8 +199,7 @@ def log_stripe_api_call(
             operation=operation,
             status="error",
             duration_ms=duration_ms,
-            **context_fields,
-            **error_fields,
+            **merged_fields,
         )
         raise
     else:

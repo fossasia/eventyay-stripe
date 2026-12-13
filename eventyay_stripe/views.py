@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import re
 import urllib.parse
 from http import HTTPStatus
 
@@ -942,10 +943,13 @@ class StripeOrderView(View):
 
 @method_decorator(xframe_options_exempt, "dispatch")
 class ReturnView(StripeOrderView, View):
+    _SOURCE_ID_RE = re.compile(r"^src_[A-Za-z0-9]{1,64}$")
+
     def get(self, request, *args, **kwargs):
         prov = self.pprov
         prov._init_api()
         source_id = request.GET.get("source")
+        safe_source_id = source_id if isinstance(source_id, str) and self._SOURCE_ID_RE.fullmatch(source_id) else None
         try:
             with log_stripe_api_call(
                 logger,
@@ -953,7 +957,7 @@ class ReturnView(StripeOrderView, View):
                 event_id=request.event.pk,
                 order_code=self.order.code,
                 payment_id=self.payment.pk,
-                stripe_object_id=source_id,
+                stripe_object_id=safe_source_id,
             ):
                 src = stripe.Source.retrieve(source_id, **prov.api_config)
         except stripe.error.InvalidRequestError as exc:
@@ -964,7 +968,7 @@ class ReturnView(StripeOrderView, View):
                 event_id=request.event.pk,
                 order_code=self.order.code,
                 payment_id=self.payment.pk,
-                stripe_object_id=source_id,
+                stripe_object_id=safe_source_id,
                 **extract_safe_stripe_error(exc),
             )
             messages.error(

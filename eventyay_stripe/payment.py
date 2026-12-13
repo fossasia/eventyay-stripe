@@ -171,6 +171,16 @@ class StripeSettingsHolder(BasePaymentProvider):
 
     def settings_content_render(self, request):
         has_secret = bool(self.settings.connect_secret_key or self.settings.connect_test_secret_key)
+        log_structured(
+            logger,
+            logging.DEBUG,
+            "stripe.config.loaded",
+            event_id=self.event.pk,
+            uses_connect=_uses_stripe_connect(self.settings),
+            testmode=_stripe_provider_testmode(self.event, self.settings),
+            enabled=self.settings.get("_enabled", as_type=bool),
+            connect_configured=bool(self.settings.connect_client_id and has_secret),
+        )
 
         if not self.settings.connect_client_id or not has_secret:
             # Global Stripe Connect credentials not configured by administrator
@@ -1003,7 +1013,7 @@ class StripeMethod(BasePaymentProvider):
 
         def retrieve_payment_intent(payment_info):
             if "id" in payment_info:
-                return stripe.PaymentIntent.retrieve(payment_info["id"], expand=["latest_charge"], **self.api_config)
+                return self.intent_factory.retrieve_payment_intent(payment_info, **self.api_config)
 
         try:
             if self.payment_is_valid_session(request):
