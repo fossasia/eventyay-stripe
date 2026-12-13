@@ -1301,27 +1301,29 @@ class StripeMethod(BasePaymentProvider):
             raise PaymentException(_("Stripe returned an error")) from err
         else:
             refund.info = str(r)
-            log_structured(
-                logger,
-                logging.INFO,
-                "stripe.refund.completed",
-                event_id=self.event.pk,
-                order_code=refund.order.code,
-                payment_id=refund.payment_id,
-                refund_id=refund.pk,
-                stripe_object_id=getattr(r, "id", None),
-                refund_status=r.status,
-            )
+            refund_log_fields = {
+                "event_id": self.event.pk,
+                "order_code": refund.order.code,
+                "payment_id": refund.payment_id,
+                "refund_id": refund.pk,
+                "stripe_object_id": getattr(r, "id", None),
+                "refund_status": r.status,
+            }
             if r.status == "succeeded":
                 refund.done()
+                log_structured(logger, logging.INFO, "stripe.refund.completed", **refund_log_fields)
             elif r.status == "pending":
                 # Stripe has accepted the refund but not paid it out yet; the refund.updated webhook completes it.
                 refund.state = OrderRefund.REFUND_STATE_TRANSIT
                 refund.save()
+                log_structured(logger, logging.INFO, "stripe.refund.pending", **refund_log_fields)
             elif r.status in ("failed", "canceled"):
                 refund.state = OrderRefund.REFUND_STATE_FAILED
                 refund.execution_date = now()
                 refund.save()
+                log_structured(logger, logging.WARNING, "stripe.refund.failed", **refund_log_fields)
+            else:
+                log_structured(logger, logging.INFO, "stripe.refund.response_received", **refund_log_fields)
 
 
 class Redirector(StripeMethod):
@@ -1368,6 +1370,7 @@ class StripeCreditCard(StripeMethod):
     def payment_form_render(self, request, total) -> str:
         account = get_stripe_account_key(self)
         if not RegisteredApplePayDomain.objects.filter(account=account, domain=request.host).exists():
+            stripe_verify_domain.apply_async(args=(self.event.pk, request.host))
             log_structured(
                 logger,
                 logging.INFO,
@@ -1375,7 +1378,6 @@ class StripeCreditCard(StripeMethod):
                 event_id=self.event.pk,
                 domain=request.host,
             )
-            stripe_verify_domain.apply_async(args=(self.event.pk, request.host))
 
         template = get_template("plugins/stripe/checkout_payment_form_cc.html")
         ctx = {

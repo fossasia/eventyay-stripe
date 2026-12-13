@@ -40,6 +40,19 @@ def test_redact_text_bounds_long_strings_without_at_sign():
     assert len(redacted) <= 515
 
 
+def test_redact_text_never_leaks_partial_email_at_truncation_boundary():
+    boundary_with_space = ("a " * 252) + "alice@example.com"
+    redacted_space = redact_text(boundary_with_space)
+    assert "alice" not in redacted_space
+    assert "example" not in redacted_space
+
+    boundary_token = ("a" * 505) + "alice@example.com"
+    redacted_token = redact_text(boundary_token)
+    assert "alice" not in redacted_token
+    assert "example" not in redacted_token
+    assert "@" not in redacted_token
+
+
 def test_sanitize_log_fields_redacts_sensitive_keys_nested_dicts_and_drops_none():
     fields = sanitize_log_fields(
         {
@@ -171,12 +184,24 @@ def test_log_stripe_api_call_logs_success_and_error_without_leaking_exception_me
     assert "stripe.api.call" in ok_record.message
     assert "operation=payment_intent.create" in ok_record.message
     assert "status=ok" in ok_record.message
+    assert "retries=0" in ok_record.message
     assert "duration_ms=" in ok_record.message
 
     assert "operation=refund.create" in err_record.message
     assert "status=error" in err_record.message
+    assert "retries=0" in err_record.message
     assert "error_type=BoomError" in err_record.message
     assert "http_status=500" in err_record.message
     assert "stripe_request_id=req_fail" in err_record.message
     assert "sk_live_secret999" not in err_record.message
     assert "victim@example.com" not in err_record.message
+
+
+def test_log_stripe_api_call_records_explicit_retry_count(caplog):
+    test_logger = logging.getLogger("eventyay_stripe.test.api_retries")
+    with caplog.at_level(logging.INFO, logger=test_logger.name):
+        with log_stripe_api_call(test_logger, "charge.retrieve", retries=2, event_id=5):
+            pass
+
+    assert len(caplog.records) == 1
+    assert "retries=2" in caplog.records[0].message

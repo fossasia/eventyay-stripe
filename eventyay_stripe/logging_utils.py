@@ -85,13 +85,20 @@ def _clean_control_chars(text: str) -> str:
 def redact_text(value: str) -> str:
     """Redact Stripe secret keys, client secrets, and email addresses from free-form text."""
     text = value if isinstance(value, str) else str(value)
-    if len(text) > _MAX_FREE_TEXT_LEN:
-        text = text[:_MAX_FREE_TEXT_LEN] + "..."
-    text = _clean_control_chars(text)
-    redacted = _STRIPE_SECRET_RE.sub("[REDACTED_KEY]", text)
+    bounded = text[: _MAX_FREE_TEXT_LEN + 256]
+    cleaned = _clean_control_chars(bounded)
+    redacted = _STRIPE_SECRET_RE.sub("[REDACTED_KEY]", cleaned)
     if "@" in redacted:
         redacted = _EMAIL_RE.sub("[REDACTED_EMAIL]", redacted)
-    return redacted
+    if len(text) <= _MAX_FREE_TEXT_LEN and len(redacted) <= _MAX_FREE_TEXT_LEN:
+        return redacted
+    if len(redacted) > _MAX_FREE_TEXT_LEN:
+        cut = redacted[:_MAX_FREE_TEXT_LEN]
+        # Drop any partial trailing token split by truncation so no email/secret fragment survives.
+        if not redacted[_MAX_FREE_TEXT_LEN].isspace():
+            cut = cut.rsplit(None, 1)[0] if any(ch.isspace() for ch in cut) else ""
+        return f"{cut}..." if cut else "..."
+    return f"{redacted}..."
 
 
 def _sanitize_value(value: object) -> object:
@@ -182,16 +189,18 @@ def extract_safe_stripe_error(err: Exception) -> dict[str, object]:
 def log_stripe_api_call(
     logger: logging.Logger,
     operation: str,
+    *,
+    retries: int = 0,
     **context_fields: object,
 ):
-    """Log duration and outcome of an outbound Stripe API call without request/response bodies."""
+    """Log duration, retry count, and outcome of an outbound Stripe API call without bodies."""
     start = time.monotonic()
     try:
         yield
     except Exception as exc:
         duration_ms = round((time.monotonic() - start) * 1000, 2)
         error_fields = extract_safe_stripe_error(exc)
-        merged_fields = {**context_fields, **error_fields}
+        merged_fields = {**context_fields, "retries": retries, **error_fields}
         log_structured(
             logger,
             logging.ERROR,
@@ -204,6 +213,7 @@ def log_stripe_api_call(
         raise
     else:
         duration_ms = round((time.monotonic() - start) * 1000, 2)
+        merged_fields = {**context_fields, "retries": retries}
         log_structured(
             logger,
             logging.INFO,
@@ -211,5 +221,5 @@ def log_stripe_api_call(
             operation=operation,
             status="ok",
             duration_ms=duration_ms,
-            **context_fields,
+            **merged_fields,
         )

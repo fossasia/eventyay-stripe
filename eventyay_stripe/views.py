@@ -225,6 +225,7 @@ def oauth_return(request, *args, **kwargs):
                     source="oauth_connect",
                 )
 
+            resulting_enabled = bool(event.settings.get("payment_stripe__enabled", as_type=bool))
             log_structured(
                 logger,
                 logging.INFO,
@@ -233,9 +234,10 @@ def oauth_return(request, *args, **kwargs):
                 livemode=bool(data.get("livemode")),
                 connect_user_id=data.get("stripe_user_id"),
                 merchant_country=account.get("country"),
-                enabled=enabled_plugin,
+                enabled=resulting_enabled,
             )
             domain = get_domain_for_event(event)
+            stripe_verify_domain.apply_async(args=(event.pk, domain))
             log_structured(
                 logger,
                 logging.INFO,
@@ -243,7 +245,6 @@ def oauth_return(request, *args, **kwargs):
                 event_id=event.pk,
                 domain=domain,
             )
-            stripe_verify_domain.apply_async(args=(event.pk, domain))
 
     return redirect(
         reverse(
