@@ -190,17 +190,18 @@ def log_stripe_api_call(
     logger: logging.Logger,
     operation: str,
     *,
-    retries: int = 0,
+    retries: int | None = None,
     **context_fields: object,
 ):
-    """Log duration, retry count, and outcome of an outbound Stripe API call without bodies."""
+    """Log duration, optional caller retry count, and outcome of an outbound Stripe API call."""
     start = time.monotonic()
+    retry_fields = {"retries": retries} if retries is not None else {}
     try:
         yield
     except Exception as exc:
         duration_ms = round((time.monotonic() - start) * 1000, 2)
         error_fields = extract_safe_stripe_error(exc)
-        merged_fields = {**context_fields, "retries": retries, **error_fields}
+        merged_fields = {**context_fields, **retry_fields, **error_fields}
         log_structured(
             logger,
             logging.ERROR,
@@ -213,7 +214,7 @@ def log_stripe_api_call(
         raise
     else:
         duration_ms = round((time.monotonic() - start) * 1000, 2)
-        merged_fields = {**context_fields, "retries": retries}
+        merged_fields = {**context_fields, **retry_fields}
         log_structured(
             logger,
             logging.INFO,

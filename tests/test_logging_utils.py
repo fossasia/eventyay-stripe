@@ -184,12 +184,12 @@ def test_log_stripe_api_call_logs_success_and_error_without_leaking_exception_me
     assert "stripe.api.call" in ok_record.message
     assert "operation=payment_intent.create" in ok_record.message
     assert "status=ok" in ok_record.message
-    assert "retries=0" in ok_record.message
+    assert "retries=" not in ok_record.message
     assert "duration_ms=" in ok_record.message
 
     assert "operation=refund.create" in err_record.message
     assert "status=error" in err_record.message
-    assert "retries=0" in err_record.message
+    assert "retries=" not in err_record.message
     assert "error_type=BoomError" in err_record.message
     assert "http_status=500" in err_record.message
     assert "stripe_request_id=req_fail" in err_record.message
