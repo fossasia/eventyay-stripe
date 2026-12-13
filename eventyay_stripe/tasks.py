@@ -7,6 +7,7 @@ from eventyay.base.services.tasks import EventTask
 from eventyay.celery_app import app
 from eventyay.multidomain.urlreverse import get_event_domain
 
+from .logging_utils import extract_safe_stripe_error, log_stripe_api_call, log_structured
 from .models import RegisteredApplePayDomain
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,13 @@ def get_stripe_account_key(prov):
 def stripe_verify_domain(event, domain):
     from .payment import StripeCreditCard
 
+    log_structured(
+        logger,
+        logging.INFO,
+        "stripe.task.verify_domain.started",
+        event_id=event.pk,
+        domain=domain,
+    )
     prov = StripeCreditCard(event)
     account = get_stripe_account_key(prov)
 
@@ -44,12 +52,36 @@ def stripe_verify_domain(event, domain):
         api_config["stripe_account"] = prov.settings.connect_user_id
 
     if RegisteredApplePayDomain.objects.filter(account=account, domain=domain).exists():
+        log_structured(
+            logger,
+            logging.DEBUG,
+            "stripe.task.verify_domain.skipped",
+            event_id=event.pk,
+            domain=domain,
+            reason="already_verified",
+        )
         return
 
     try:
-        resp = stripe.ApplePayDomain.create(domain_name=domain, **api_config)
-    except stripe.error.StripeError:
-        logger.exception("Could not verify domain with Stripe")
+        with log_stripe_api_call(logger, "apple_pay_domain.create", event_id=event.pk):
+            resp = stripe.ApplePayDomain.create(domain_name=domain, **api_config)
+    except stripe.error.StripeError as exc:
+        log_structured(
+            logger,
+            logging.ERROR,
+            "stripe.task.verify_domain.failed",
+            event_id=event.pk,
+            domain=domain,
+            **extract_safe_stripe_error(exc),
+        )
     else:
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.task.verify_domain.succeeded",
+            event_id=event.pk,
+            domain=domain,
+            livemode=bool(resp.livemode),
+        )
         if resp.livemode:
             RegisteredApplePayDomain.objects.create(domain=domain, account=account)
