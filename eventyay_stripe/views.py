@@ -780,6 +780,17 @@ def source_webhook(event, event_json, source_id, rso):
                     stripe_object_id=source_id,
                     error_type=type(exc).__name__,
                 )
+            else:
+                log_structured(
+                    logger,
+                    logging.INFO,
+                    "stripe.webhook.source_charged",
+                    event_id=event.pk,
+                    order_code=order.code,
+                    payment_id=payment.pk,
+                    stripe_event_id=stripe_event_id,
+                    stripe_object_id=source_id,
+                )
         elif src.status == "failed":
             payment.fail(info=str(src))
             log_structured(

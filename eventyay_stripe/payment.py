@@ -985,35 +985,43 @@ class StripeMethod(BasePaymentProvider):
 
     def _handle_intent_response(self, request, payment, intent=None):
         def create_payment_intent(self, payment, payment_method_id, idempotency_key_seed, request, params):
-            return stripe.PaymentIntent.create(
-                amount=self._get_amount(payment),
-                currency=self.event.currency.lower(),
-                payment_method=payment_method_id,
-                **payment_method_types_params(self.method),
-                confirmation_method=self.confirmation_method,
-                confirm=True,
-                description=f"{self.event.slug.upper()}-{payment.order.code}",
-                metadata={
-                    "order": str(payment.order.id),
-                    "event": self.event.id,
-                    "code": payment.order.code,
-                },
-                idempotency_key=f"{self.event.id}{payment.order.code}{idempotency_key_seed}",
-                return_url=build_absolute_uri(
-                    self.event,
-                    "plugins:eventyay_stripe:sca.return",
-                    kwargs={
-                        "order": payment.order.code,
-                        "payment": payment.pk,
-                        "hash": payment.order.tagged_secret("plugins:eventyay_stripe"),
+            with log_stripe_api_call(
+                logger,
+                "payment_intent.create",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                method=self.method,
+            ):
+                return stripe.PaymentIntent.create(
+                    amount=self._get_amount(payment),
+                    currency=self.event.currency.lower(),
+                    payment_method=payment_method_id,
+                    **payment_method_types_params(self.method),
+                    confirmation_method=self.confirmation_method,
+                    confirm=True,
+                    description=f"{self.event.slug.upper()}-{payment.order.code}",
+                    metadata={
+                        "order": str(payment.order.id),
+                        "event": self.event.id,
+                        "code": payment.order.code,
                     },
-                ),
-                expand=["latest_charge"],
-                **self._prepare_api_connect_args(payment),
-                **self.api_config,
-                **self._intent_api_args(request, payment),
-                **params,
-            )
+                    idempotency_key=f"{self.event.id}{payment.order.code}{idempotency_key_seed}",
+                    return_url=build_absolute_uri(
+                        self.event,
+                        "plugins:eventyay_stripe:sca.return",
+                        kwargs={
+                            "order": payment.order.code,
+                            "payment": payment.pk,
+                            "hash": payment.order.tagged_secret("plugins:eventyay_stripe"),
+                        },
+                    ),
+                    expand=["latest_charge"],
+                    **self._prepare_api_connect_args(payment),
+                    **self.api_config,
+                    **self._intent_api_args(request, payment),
+                    **params,
+                )
 
         def retrieve_payment_intent(payment_info):
             if "id" in payment_info:
