@@ -869,29 +869,25 @@ def _log_permission_denied(resource: str, permission: str):
     def decorator(view_func):
         @wraps(view_func)
         def wrapped(request, *args, **kwargs):
+            def _emit():
+                log_structured(
+                    logger,
+                    logging.WARNING,
+                    "stripe.permission.denied",
+                    event_id=getattr(getattr(request, "event", None), "pk", None),
+                    organizer_id=getattr(getattr(request, "organizer", None), "pk", None),
+                    resource=resource,
+                    permission=permission,
+                    outcome="permission_denied",
+                )
+
             try:
                 response = view_func(request, *args, **kwargs)
             except PermissionDenied:
-                log_structured(
-                    logger,
-                    logging.WARNING,
-                    "stripe.permission.denied",
-                    event_id=getattr(getattr(request, "event", None), "pk", None),
-                    resource=resource,
-                    permission=permission,
-                    outcome="permission_denied",
-                )
+                _emit()
                 raise
             if getattr(response, "status_code", None) == HTTPStatus.FORBIDDEN:
-                log_structured(
-                    logger,
-                    logging.WARNING,
-                    "stripe.permission.denied",
-                    event_id=getattr(getattr(request, "event", None), "pk", None),
-                    resource=resource,
-                    permission=permission,
-                    outcome="permission_denied",
-                )
+                _emit()
             return response
 
         return wrapped
@@ -925,7 +921,7 @@ def oauth_disconnect(request, **kwargs):
         logging.INFO,
         "stripe.oauth.disconnected",
         event_id=request.event.pk,
-        organizer_slug=request.event.organizer.slug,
+        organizer_id=request.event.organizer_id,
         enabled=False,
     )
     messages.success(request, _("Your Stripe account has been disconnected."))
@@ -1251,6 +1247,10 @@ class ScaReturnView(StripeOrderView, View):
         return render(request, "plugins/stripe/sca_return.html", ctx)
 
 
+@method_decorator(
+    _log_permission_denied("stripe_organizer_settings", "can_change_organizer_settings"),
+    name="dispatch",
+)
 class OrganizerSettingsFormView(
     DecoupleMixin, OrganizerDetailViewMixin, AdministratorPermissionRequiredMixin, TemplateView
 ):

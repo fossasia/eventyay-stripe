@@ -690,20 +690,24 @@ class StripeMethod(BasePaymentProvider):
     def payment_partial_refund_supported(self, payment: OrderPayment) -> bool:
         return True
 
+    def _log_checkout_prepare_failed(self, outcome: str, **extra: object) -> None:
+        log_structured(
+            logger,
+            logging.WARNING,
+            "stripe.checkout.prepare_failed",
+            event_id=self.event.pk,
+            provider=self.identifier,
+            outcome=outcome,
+            **extra,
+        )
+
     def checkout_prepare(self, request, cart):
         payment_method_id = request.POST.get(f"stripe_{self.method}_payment_method_id", "") or request.POST.get(
             "stripe_payment_method_id", ""
         )
         request.session[f"payment_stripe_{self.method}_payment_method_id"] = payment_method_id
         if payment_method_id == "":
-            log_structured(
-                logger,
-                logging.WARNING,
-                "stripe.checkout.prepare_failed",
-                event_id=self.event.pk,
-                provider=self.identifier,
-                outcome="missing_payment_method_id",
-            )
+            self._log_checkout_prepare_failed("missing_payment_method_id")
             messages.warning(request, _("You may need to enable JavaScript for Stripe payments."))
             return False
         return True
@@ -1698,6 +1702,10 @@ class StripeBancontact(Redirector):
             request.session["payment_stripe_bancontact_payment_method_id"] = None
             request.session["payment_stripe_bancontact_account"] = form.cleaned_data["account"]
             return True
+        self._log_checkout_prepare_failed(
+            "invalid_payment_form",
+            error_fields=",".join(sorted(form.errors.keys())),
+        )
         return False
 
     def payment_presale_render(self, payment: OrderPayment) -> str:
@@ -1779,6 +1787,10 @@ class StripeSofort(StripeMethod):
         if form.is_valid():
             request.session["payment_stripe_sofort_bank_country"] = form.cleaned_data["bank_country"]
             return True
+        self._log_checkout_prepare_failed(
+            "invalid_payment_form",
+            error_fields=",".join(sorted(form.errors.keys())),
+        )
         return False
 
     def payment_can_retry(self, payment):
@@ -1851,6 +1863,10 @@ class StripeEPS(Redirector):
             request.session["payment_stripe_eps_payment_method_id"] = None
             request.session["payment_stripe_eps_account"] = form.cleaned_data["account"]
             return True
+        self._log_checkout_prepare_failed(
+            "invalid_payment_form",
+            error_fields=",".join(sorted(form.errors.keys())),
+        )
         return False
 
     def payment_presale_render(self, payment: OrderPayment) -> str:
