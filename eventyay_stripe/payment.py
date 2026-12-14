@@ -694,7 +694,7 @@ class StripeMethod(BasePaymentProvider):
         }
 
     def _init_api(self):
-        stripe.api_version = "2024-11-20.acacia"
+        stripe.api_version = getattr(settings, "STRIPE_API_VERSION", "2024-11-20.acacia")
         stripe.set_app_info("eventyay-stripe", version=__version__, url="https://github.com/fossasia/eventyay-stripe")
 
     def _intent_api_args(self, request, payment):
