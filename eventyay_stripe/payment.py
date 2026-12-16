@@ -45,6 +45,7 @@ from geoip2.errors import AddressNotFoundError
 from pydantic import ValidationError
 
 from . import __version__
+from .logging_utils import extract_safe_stripe_error, log_stripe_api_call, log_structured
 from .models import ReferencedStripeObject, RegisteredApplePayDomain
 from .tasks import get_stripe_account_key, stripe_verify_domain
 from .utils import (
@@ -160,11 +161,26 @@ class StripeSettingsHolder(BasePaymentProvider):
             kwargs["stripe_user"] = {"country": country}
 
         authorize_url = stripe.OAuth.authorize_url(**kwargs)
-        logger.info("Generated Stripe Connect OAuth URL")
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.oauth.authorize_url_generated",
+            event_id=self.event.pk,
+        )
         return authorize_url
 
     def settings_content_render(self, request):
         has_secret = bool(self.settings.connect_secret_key or self.settings.connect_test_secret_key)
+        log_structured(
+            logger,
+            logging.DEBUG,
+            "stripe.config.loaded",
+            event_id=self.event.pk,
+            uses_connect=_uses_stripe_connect(self.settings),
+            testmode=_stripe_provider_testmode(self.event, self.settings),
+            enabled=self.settings.get("_enabled", as_type=bool),
+            connect_configured=bool(self.settings.connect_client_id and has_secret),
+        )
 
         if not self.settings.connect_client_id or not has_secret:
             # Global Stripe Connect credentials not configured by administrator
@@ -524,13 +540,29 @@ class StripeSettingsHolder(BasePaymentProvider):
 class StripeErrorHandlerMixin:
     def handle_card_error(self, e, payment):
         err = e.json_body["error"] if e.json_body else {"message": str(e)}
-        logger.exception("Stripe error: %s", err)
+        log_structured(
+            logger,
+            logging.WARNING,
+            "stripe.payment.card_error",
+            event_id=payment.order.event_id,
+            order_code=payment.order.code,
+            payment_id=payment.pk,
+            **extract_safe_stripe_error(e),
+        )
         payment.fail(info={"error": True, "message": err["message"]})
         raise PaymentException(_("Stripe reported an error: %s") % err["message"])
 
     def handle_stripe_error(self, e, payment):
         err = e.json_body.get("error", {"message": str(e)}) if e.json_body else {"message": str(e)}
-        logger.exception("Stripe error: %s", err)
+        log_structured(
+            logger,
+            logging.ERROR,
+            "stripe.payment.stripe_error",
+            event_id=payment.order.event_id,
+            order_code=payment.order.code,
+            payment_id=payment.pk,
+            **extract_safe_stripe_error(e),
+        )
         if err.get("code") != "idempotency_key_in_use":
             payment.fail(info={"error": True, "message": err["message"]})
             raise PaymentException(
@@ -587,15 +619,33 @@ class PaymentIntentFactory:
                     },
                 }
         except Exception as e:
-            logger.warning("Could not set shipping information for payment intent: %s", str(e))
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.payment.shipping_extract_failed",
+                event_id=event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                error_type=type(e).__name__,
+            )
             raise PaymentException(
                 _("Could not extract shipping information from the order. This is required for payment compliance.")
             ) from e
         base_params.update(kwargs)
-        return stripe.PaymentIntent.create(**base_params)
+        with log_stripe_api_call(
+            logger,
+            "payment_intent.create",
+            event_id=event.pk,
+            order_code=payment.order.code,
+            payment_id=payment.pk,
+            method=method,
+        ):
+            return stripe.PaymentIntent.create(**base_params)
 
     def retrieve_payment_intent(self, payment_info, **kwargs):
-        return stripe.PaymentIntent.retrieve(payment_info["id"], expand=["latest_charge"], **kwargs)
+        intent_id = payment_info["id"]
+        with log_stripe_api_call(logger, "payment_intent.retrieve", stripe_object_id=intent_id):
+            return stripe.PaymentIntent.retrieve(intent_id, expand=["latest_charge"], **kwargs)
 
 
 class StripeMethod(BasePaymentProvider):
@@ -640,12 +690,24 @@ class StripeMethod(BasePaymentProvider):
     def payment_partial_refund_supported(self, payment: OrderPayment) -> bool:
         return True
 
+    def _log_checkout_prepare_failed(self, outcome: str, **extra: object) -> None:
+        log_structured(
+            logger,
+            logging.WARNING,
+            "stripe.checkout.prepare_failed",
+            event_id=self.event.pk,
+            provider=self.identifier,
+            outcome=outcome,
+            **extra,
+        )
+
     def checkout_prepare(self, request, cart):
         payment_method_id = request.POST.get(f"stripe_{self.method}_payment_method_id", "") or request.POST.get(
             "stripe_payment_method_id", ""
         )
         request.session[f"payment_stripe_{self.method}_payment_method_id"] = payment_method_id
         if payment_method_id == "":
+            self._log_checkout_prepare_failed("missing_payment_method_id")
             messages.warning(request, _("You may need to enable JavaScript for Stripe payments."))
             return False
         return True
@@ -693,9 +755,31 @@ class StripeMethod(BasePaymentProvider):
             "api_key": self.settings.secret_key,
         }
 
+    def _log_presale_parse_error(self, payment: OrderPayment, exc: Exception | None = None) -> None:
+        log_structured(
+            logger,
+            logging.WARNING,
+            "stripe.payment.presale_render_parse_error",
+            event_id=self.event.pk,
+            order_code=payment.order.code,
+            payment_id=payment.pk,
+            provider=self.identifier,
+            error_type=type(exc).__name__ if exc is not None else "missing_payment_details",
+        )
+
     def _init_api(self):
         stripe.api_version = getattr(settings, "STRIPE_API_VERSION", "2024-11-20.acacia")
         stripe.set_app_info("eventyay-stripe", version=__version__, url="https://github.com/fossasia/eventyay-stripe")
+        log_structured(
+            logger,
+            logging.DEBUG,
+            "stripe.api.initialized",
+            event_id=self.event.pk,
+            provider=self.identifier,
+            uses_connect=_uses_stripe_connect(self.settings),
+            testmode=_stripe_provider_testmode(self.event, self.settings),
+            api_version=stripe.api_version,
+        )
 
     def _intent_api_args(self, request, payment):
         return {}
@@ -767,23 +851,71 @@ class StripeMethod(BasePaymentProvider):
         )
 
     def _redirect_payment(self, intent, request, payment):
+        intent_id = getattr(intent, "id", None)
         if intent.status == "requires_action":
             payment.info = str(intent)
             payment.state = OrderPayment.PAYMENT_STATE_CREATED
             payment.save()
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.payment.requires_action",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                stripe_object_id=intent_id,
+            )
             return self._perform_sca_redirect(request, payment)
         if intent.status == "requires_confirmation":
             payment.info = str(intent)
             payment.state = OrderPayment.PAYMENT_STATE_CREATED
             payment.save()
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.payment.requires_confirmation",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                stripe_object_id=intent_id,
+            )
             self._confirm_intent(request, payment)
         elif intent.status == "succeeded" and intent.latest_charge.paid:
             try:
                 payment.info = str(intent)
                 payment.confirm()
+                log_structured(
+                    logger,
+                    logging.INFO,
+                    "stripe.payment.confirmed",
+                    event_id=self.event.pk,
+                    order_code=payment.order.code,
+                    payment_id=payment.pk,
+                    stripe_object_id=intent_id,
+                    provider=self.identifier,
+                )
             except Quota.QuotaExceededException as e:
+                log_structured(
+                    logger,
+                    logging.WARNING,
+                    "stripe.payment.quota_exceeded",
+                    event_id=self.event.pk,
+                    order_code=payment.order.code,
+                    payment_id=payment.pk,
+                    stripe_object_id=intent_id,
+                )
                 raise PaymentException(str(e)) from e
             except SendMailException as e:
+                log_structured(
+                    logger,
+                    logging.ERROR,
+                    "stripe.payment.confirmation_mail_failed",
+                    event_id=self.event.pk,
+                    order_code=payment.order.code,
+                    payment_id=payment.pk,
+                    stripe_object_id=intent_id,
+                    error_type=type(e).__name__,
+                )
                 raise PaymentException(_("There was an error sending the confirmation mail.")) from e
         elif intent.status == "processing":
             if request:
@@ -794,12 +926,39 @@ class StripeMethod(BasePaymentProvider):
             payment.info = str(intent)
             payment.state = OrderPayment.PAYMENT_STATE_PENDING
             payment.save()
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.payment.processing",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                stripe_object_id=intent_id,
+            )
         elif intent.status == "requires_payment_method":
             if request:
                 messages.warning(request, _("Your payment failed. Please try again."))
             payment.fail(info=str(intent))
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.payment.requires_payment_method",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                stripe_object_id=intent_id,
+            )
         else:
-            logger.info("Charge failed: %s", intent)
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.payment.intent_failed",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                stripe_object_id=intent_id,
+                intent_status=getattr(intent, "status", None),
+            )
             payment.fail(info=str(intent))
             raise PaymentException(_("Stripe reported an error: %s") % intent.last_payment_error.message)
 
@@ -826,39 +985,47 @@ class StripeMethod(BasePaymentProvider):
 
     def _handle_intent_response(self, request, payment, intent=None):
         def create_payment_intent(self, payment, payment_method_id, idempotency_key_seed, request, params):
-            return stripe.PaymentIntent.create(
-                amount=self._get_amount(payment),
-                currency=self.event.currency.lower(),
-                payment_method=payment_method_id,
-                **payment_method_types_params(self.method),
-                confirmation_method=self.confirmation_method,
-                confirm=True,
-                description=f"{self.event.slug.upper()}-{payment.order.code}",
-                metadata={
-                    "order": str(payment.order.id),
-                    "event": self.event.id,
-                    "code": payment.order.code,
-                },
-                idempotency_key=f"{self.event.id}{payment.order.code}{idempotency_key_seed}",
-                return_url=build_absolute_uri(
-                    self.event,
-                    "plugins:eventyay_stripe:sca.return",
-                    kwargs={
-                        "order": payment.order.code,
-                        "payment": payment.pk,
-                        "hash": payment.order.tagged_secret("plugins:eventyay_stripe"),
+            with log_stripe_api_call(
+                logger,
+                "payment_intent.create",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                method=self.method,
+            ):
+                return stripe.PaymentIntent.create(
+                    amount=self._get_amount(payment),
+                    currency=self.event.currency.lower(),
+                    payment_method=payment_method_id,
+                    **payment_method_types_params(self.method),
+                    confirmation_method=self.confirmation_method,
+                    confirm=True,
+                    description=f"{self.event.slug.upper()}-{payment.order.code}",
+                    metadata={
+                        "order": str(payment.order.id),
+                        "event": self.event.id,
+                        "code": payment.order.code,
                     },
-                ),
-                expand=["latest_charge"],
-                **self._prepare_api_connect_args(payment),
-                **self.api_config,
-                **self._intent_api_args(request, payment),
-                **params,
-            )
+                    idempotency_key=f"{self.event.id}{payment.order.code}{idempotency_key_seed}",
+                    return_url=build_absolute_uri(
+                        self.event,
+                        "plugins:eventyay_stripe:sca.return",
+                        kwargs={
+                            "order": payment.order.code,
+                            "payment": payment.pk,
+                            "hash": payment.order.tagged_secret("plugins:eventyay_stripe"),
+                        },
+                    ),
+                    expand=["latest_charge"],
+                    **self._prepare_api_connect_args(payment),
+                    **self.api_config,
+                    **self._intent_api_args(request, payment),
+                    **params,
+                )
 
         def retrieve_payment_intent(payment_info):
             if "id" in payment_info:
-                return stripe.PaymentIntent.retrieve(payment_info["id"], expand=["latest_charge"], **self.api_config)
+                return self.intent_factory.retrieve_payment_intent(payment_info, **self.api_config)
 
         try:
             if self.payment_is_valid_session(request):
@@ -913,34 +1080,46 @@ class StripeMethod(BasePaymentProvider):
 
         try:
             payment_info = json.loads(payment.info)
+            intent_id = payment_info["id"]
 
-            intent = stripe.PaymentIntent.confirm(
-                payment_info["id"],
-                return_url=build_absolute_uri(
-                    self.event,
-                    "plugins:eventyay_stripe:sca.return",
-                    kwargs={
-                        "order": payment.order.code,
-                        "payment": payment.pk,
-                        "hash": payment.order.tagged_secret("plugins:eventyay_stripe"),
-                    },
-                ),
-                expand=["latest_charge"],
-                **self.api_config,
-            )
+            with log_stripe_api_call(
+                logger,
+                "payment_intent.confirm",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                stripe_object_id=intent_id,
+            ):
+                intent = stripe.PaymentIntent.confirm(
+                    intent_id,
+                    return_url=build_absolute_uri(
+                        self.event,
+                        "plugins:eventyay_stripe:sca.return",
+                        kwargs={
+                            "order": payment.order.code,
+                            "payment": payment.pk,
+                            "hash": payment.order.tagged_secret("plugins:eventyay_stripe"),
+                        },
+                    ),
+                    expand=["latest_charge"],
+                    **self.api_config,
+                )
 
             payment.info = str(intent)
             payment.save()
 
             self._handle_intent_response(request, payment)
         except stripe.error.CardError as e:
-            if e.json_body:
-                err = e.json_body["error"]
-                logger.exception("Stripe error: %s", str(err))
-            else:
-                err = {"message": str(e)}
-                logger.exception("Stripe error: %s", str(e))
-            logger.info("Stripe card error: %s", str(err))
+            err = e.json_body["error"] if e.json_body else {"message": str(e)}
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.payment.card_error",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                **extract_safe_stripe_error(e),
+            )
             payment.fail(
                 info={
                     "error": True,
@@ -949,12 +1128,16 @@ class StripeMethod(BasePaymentProvider):
             )
             raise PaymentException(_("Stripe reported an error with your card: %s"), err["message"]) from e
         except stripe.error.InvalidRequestError as e:
-            if e.json_body:
-                err = e.json_body["error"]
-                logger.exception("Stripe error: %s", str(err))
-            else:
-                err = {"message": str(e)}
-                logger.exception("Stripe error: %s", str(e))
+            err = e.json_body["error"] if e.json_body else {"message": str(e)}
+            log_structured(
+                logger,
+                logging.ERROR,
+                "stripe.payment.confirm_failed",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                **extract_safe_stripe_error(e),
+            )
             payment.fail(
                 info={
                     "error": True,
@@ -996,6 +1179,7 @@ class StripeMethod(BasePaymentProvider):
             obj.info = json.dumps(shredded_stripe_payment_info(obj.info_data))
             obj.save(update_fields=["info"])
 
+        shredded_entries = 0
         for entry in obj.order.all_logentries().filter(action_type="eventyay.plugins.stripe.event").exclude(data=""):
             payload = entry.parsed_data
             if not isinstance(payload, dict):
@@ -1007,6 +1191,16 @@ class StripeMethod(BasePaymentProvider):
             entry.data = json.dumps(summary)
             entry.shredded = True
             entry.save(update_fields=["data", "shredded"])
+            shredded_entries += 1
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.payment.shredded",
+            event_id=self.event.pk,
+            order_code=obj.order.code,
+            payment_id=obj.pk,
+            log_entries_shredded=shredded_entries,
+        )
 
     @transaction.atomic()
     def execute_refund(self, refund: OrderRefund):
@@ -1016,6 +1210,15 @@ class StripeMethod(BasePaymentProvider):
         OrderPayment.objects.select_for_update().get(pk=refund.payment.pk)
 
         if not payment_info:
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.refund.missing_payment_info",
+                event_id=self.event.pk,
+                order_code=refund.order.code,
+                payment_id=refund.payment_id,
+                refund_id=refund.pk,
+            )
             raise PaymentException(_("No payment information found."))
 
         try:
@@ -1030,6 +1233,16 @@ class StripeMethod(BasePaymentProvider):
             else:
                 chargeid = payment_info["id"]
 
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.refund.started",
+                event_id=self.event.pk,
+                order_code=refund.order.code,
+                payment_id=refund.payment_id,
+                refund_id=refund.pk,
+                stripe_object_id=chargeid,
+            )
             refund_connect_args = {"reverse_transfer": True} if self.settings.connect_destination else {}
             application_fee_amount = payment_info.get("application_fee_amount")
             if isinstance(application_fee_amount, int) and application_fee_amount > 0:
@@ -1037,23 +1250,37 @@ class StripeMethod(BasePaymentProvider):
 
             # stripe update: from Charge to Refund
             # doc: https://docs.stripe.com/api/refunds?lang=python
-            r = stripe.Refund.create(
-                charge=chargeid,
-                amount=self._get_amount(refund),
-                **self.api_config,
-                **refund_connect_args,
-            )
+            with log_stripe_api_call(
+                logger,
+                "refund.create",
+                event_id=self.event.pk,
+                order_code=refund.order.code,
+                payment_id=refund.payment_id,
+                refund_id=refund.pk,
+                stripe_object_id=chargeid,
+            ):
+                r = stripe.Refund.create(
+                    charge=chargeid,
+                    amount=self._get_amount(refund),
+                    **self.api_config,
+                    **refund_connect_args,
+                )
         except (
             stripe.error.InvalidRequestError,
             stripe.error.AuthenticationError,
             stripe.error.APIConnectionError,
         ) as e:
-            if e.json_body and "error" in e.json_body:
-                err = e.json_body["error"]
-                logger.exception("Stripe error: %s", str(err))
-            else:
-                err = {"message": str(e)}
-                logger.exception("Stripe error: %s", str(e))
+            err = e.json_body["error"] if e.json_body and "error" in e.json_body else {"message": str(e)}
+            log_structured(
+                logger,
+                logging.ERROR,
+                "stripe.refund.failed",
+                event_id=self.event.pk,
+                order_code=refund.order.code,
+                payment_id=refund.payment_id,
+                refund_id=refund.pk,
+                **extract_safe_stripe_error(e),
+            )
             refund.info_data = err
             refund.state = OrderRefund.REFUND_STATE_FAILED
             refund.execution_date = now()
@@ -1073,20 +1300,42 @@ class StripeMethod(BasePaymentProvider):
                 )
             ) from e
         except stripe.error.StripeError as err:
-            logger.error("Stripe error: %s", str(err))
+            log_structured(
+                logger,
+                logging.ERROR,
+                "stripe.refund.stripe_error",
+                event_id=self.event.pk,
+                order_code=refund.order.code,
+                payment_id=refund.payment_id,
+                refund_id=refund.pk,
+                **extract_safe_stripe_error(err),
+            )
             raise PaymentException(_("Stripe returned an error")) from err
         else:
             refund.info = str(r)
+            refund_log_fields = {
+                "event_id": self.event.pk,
+                "order_code": refund.order.code,
+                "payment_id": refund.payment_id,
+                "refund_id": refund.pk,
+                "stripe_object_id": getattr(r, "id", None),
+                "refund_status": r.status,
+            }
             if r.status == "succeeded":
                 refund.done()
+                log_structured(logger, logging.INFO, "stripe.refund.completed", **refund_log_fields)
             elif r.status == "pending":
                 # Stripe has accepted the refund but not paid it out yet; the refund.updated webhook completes it.
                 refund.state = OrderRefund.REFUND_STATE_TRANSIT
                 refund.save()
+                log_structured(logger, logging.INFO, "stripe.refund.pending", **refund_log_fields)
             elif r.status in ("failed", "canceled"):
                 refund.state = OrderRefund.REFUND_STATE_FAILED
                 refund.execution_date = now()
                 refund.save()
+                log_structured(logger, logging.WARNING, "stripe.refund.failed", **refund_log_fields)
+            else:
+                log_structured(logger, logging.INFO, "stripe.refund.response_received", **refund_log_fields)
 
 
 class Redirector(StripeMethod):
@@ -1134,6 +1383,13 @@ class StripeCreditCard(StripeMethod):
         account = get_stripe_account_key(self)
         if not RegisteredApplePayDomain.objects.filter(account=account, domain=request.host).exists():
             stripe_verify_domain.apply_async(args=(self.event.pk, request.host))
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.task.verify_domain.enqueued",
+                event_id=self.event.pk,
+                domain=request.host,
+            )
 
         template = get_template("plugins/stripe/checkout_payment_form_cc.html")
         ctx = {
@@ -1239,21 +1495,30 @@ class StripeCreditCard(StripeMethod):
 
         try:
             payment_info = json.loads(payment.info)
+            intent_id = payment_info["id"]
 
-            intent = stripe.PaymentIntent.confirm(
-                payment_info["id"],
-                return_url=build_absolute_uri(
-                    self.event,
-                    "plugins:eventyay_stripe:sca.return",
-                    kwargs={
-                        "order": payment.order.code,
-                        "payment": payment.pk,
-                        "hash": hashlib.sha1(payment.order.secret.lower().encode()).hexdigest(),
-                    },
-                ),
-                expand=["latest_charge"],
-                **self.api_config,
-            )
+            with log_stripe_api_call(
+                logger,
+                "payment_intent.confirm",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                stripe_object_id=intent_id,
+            ):
+                intent = stripe.PaymentIntent.confirm(
+                    intent_id,
+                    return_url=build_absolute_uri(
+                        self.event,
+                        "plugins:eventyay_stripe:sca.return",
+                        kwargs={
+                            "order": payment.order.code,
+                            "payment": payment.pk,
+                            "hash": hashlib.sha1(payment.order.secret.lower().encode()).hexdigest(),
+                        },
+                    ),
+                    expand=["latest_charge"],
+                    **self.api_config,
+                )
 
             payment.info = str(intent)
             payment.save()
@@ -1261,8 +1526,15 @@ class StripeCreditCard(StripeMethod):
             self._handle_intent_response(request, payment)
         except stripe.error.CardError as e:
             err = e.json_body["error"] if e.json_body else {"message": str(e)}
-            logger.exception("Stripe error: %s", err)
-            logger.info("Stripe card error: %s", err)
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.payment.card_error",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                **extract_safe_stripe_error(e),
+            )
             payment.fail(
                 info={
                     "error": True,
@@ -1271,12 +1543,16 @@ class StripeCreditCard(StripeMethod):
             )
             raise PaymentException(_("Stripe reported an error with your card: %s") % err["message"]) from e
         except stripe.error.InvalidRequestError as e:
-            if e.json_body:
-                err = e.json_body["error"]
-                logger.exception("Stripe error: %s", str(err))
-            else:
-                err = {"message": str(e)}
-                logger.exception("Stripe error: %s", str(e))
+            err = e.json_body["error"] if e.json_body else {"message": str(e)}
+            log_structured(
+                logger,
+                logging.ERROR,
+                "stripe.payment.confirm_failed",
+                event_id=self.event.pk,
+                order_code=payment.order.code,
+                payment_id=payment.pk,
+                **extract_safe_stripe_error(e),
+            )
             payment.fail(
                 info={
                     "error": True,
@@ -1299,7 +1575,15 @@ class StripeCreditCard(StripeMethod):
             if payment_data.latest_charge:
                 latest_charge = payment_data.latest_charge
                 if isinstance(latest_charge, str):
-                    latest_charge = stripe.Charge.retrieve(latest_charge, **self.api_config)
+                    with log_stripe_api_call(
+                        logger,
+                        "charge.retrieve",
+                        event_id=self.event.pk,
+                        order_code=payment.order.code,
+                        payment_id=payment.pk,
+                        stripe_object_id=latest_charge,
+                    ):
+                        latest_charge = stripe.Charge.retrieve(latest_charge, **self.api_config)
                     validated_charge = LatestCharge(
                         payment_method_details=PaymentMethodDetails(
                             **(stripe_object_to_dict(latest_charge).get("payment_method_details") or {})
@@ -1315,7 +1599,7 @@ class StripeCreditCard(StripeMethod):
                 card = validated_source.card
 
             if not card:
-                logger.error("Could not parse payment data")
+                self._log_presale_parse_error(payment)
                 return super().payment_presale_render(payment)
             return (
                 f"{self.public_name}: "
@@ -1323,11 +1607,8 @@ class StripeCreditCard(StripeMethod):
                 f"************{card.last4 or '****'}, "
                 f"{_('expires {month}/{year}').format(month=card.exp_month, year=card.exp_year)}"
             )
-        except ValidationError as e:
-            logger.exception("Validation error occurred: %s", e)
-            return super().payment_presale_render(payment)
-        except KeyError as e:
-            logger.exception("Could not parse payment data: %s", e)
+        except (ValidationError, KeyError) as e:
+            self._log_presale_parse_error(payment, e)
             return super().payment_presale_render(payment)
 
 
@@ -1349,7 +1630,15 @@ class StripeIdeal(Redirector):
             if payment_data.latest_charge:
                 latest_charge = payment_data.latest_charge
                 if isinstance(latest_charge, str):
-                    latest_charge = stripe.Charge.retrieve(latest_charge, **self.api_config)
+                    with log_stripe_api_call(
+                        logger,
+                        "charge.retrieve",
+                        event_id=self.event.pk,
+                        order_code=payment.order.code,
+                        payment_id=payment.pk,
+                        stripe_object_id=latest_charge,
+                    ):
+                        latest_charge = stripe.Charge.retrieve(latest_charge, **self.api_config)
                 if latest_charge.payment_method_details:
                     payment_method_details = payment_data.latest_charge.payment_method_details
                     if payment_method_details.ideal:
@@ -1359,11 +1648,8 @@ class StripeIdeal(Redirector):
             else:
                 bank = None
             bank = "" if bank is None else bank.replace("_", " ").title()
-        except ValidationError as e:
-            logger.exception("Validation error occurred: %s", e)
-            return super().payment_presale_render(payment)
-        except KeyError as e:
-            logger.exception("Could not parse payment data: %s", e)
+        except (ValidationError, KeyError) as e:
+            self._log_presale_parse_error(payment, e)
             return super().payment_presale_render(payment)
 
 
@@ -1424,6 +1710,10 @@ class StripeBancontact(Redirector):
             request.session["payment_stripe_bancontact_payment_method_id"] = None
             request.session["payment_stripe_bancontact_account"] = form.cleaned_data["account"]
             return True
+        self._log_checkout_prepare_failed(
+            "invalid_payment_form",
+            error_fields=",".join(sorted(form.errors.keys())),
+        )
         return False
 
     def payment_presale_render(self, payment: OrderPayment) -> str:
@@ -1439,14 +1729,11 @@ class StripeBancontact(Redirector):
                 bank = payment_data.source.bankcontact.bank_name
 
             if not bank:
-                logger.error("Could not parse payment data")
+                self._log_presale_parse_error(payment)
                 return super().payment_presale_render(payment)
             return gettext(f"Bank account at {bank}")
-        except ValidationError as e:
-            logger.exception("Validation error occurred: %s", e)
-            return super().payment_presale_render(payment)
-        except KeyError as e:
-            logger.exception("Could not parse payment data %s", e)
+        except (ValidationError, KeyError) as e:
+            self._log_presale_parse_error(payment, e)
             return super().payment_presale_render(payment)
 
     def _intent_api_args(self, request, payment):
@@ -1508,6 +1795,10 @@ class StripeSofort(StripeMethod):
         if form.is_valid():
             request.session["payment_stripe_sofort_bank_country"] = form.cleaned_data["bank_country"]
             return True
+        self._log_checkout_prepare_failed(
+            "invalid_payment_form",
+            error_fields=",".join(sorted(form.errors.keys())),
+        )
         return False
 
     def payment_can_retry(self, payment):
@@ -1522,11 +1813,8 @@ class StripeSofort(StripeMethod):
                 iban=f"{payment_data.source.sofort.country}****{payment_data.source.sofort.iban_last4}",
                 bank=payment_data.source.sofort.bank_name,
             )
-        except ValidationError as e:
-            logger.exception("Validation error occurred: %s", e)
-            return super().payment_presale_render(payment)
-        except KeyError as e:
-            logger.exception("Could not parse payment data %s", e)
+        except (ValidationError, KeyError) as e:
+            self._log_presale_parse_error(payment, e)
             return super().payment_presale_render(payment)
 
     def _intent_api_args(self, request, payment):
@@ -1583,6 +1871,10 @@ class StripeEPS(Redirector):
             request.session["payment_stripe_eps_payment_method_id"] = None
             request.session["payment_stripe_eps_account"] = form.cleaned_data["account"]
             return True
+        self._log_checkout_prepare_failed(
+            "invalid_payment_form",
+            error_fields=",".join(sorted(form.errors.keys())),
+        )
         return False
 
     def payment_presale_render(self, payment: OrderPayment) -> str:
@@ -1602,11 +1894,8 @@ class StripeEPS(Redirector):
 
             return gettext(f"Bank account at {bank}")
 
-        except ValidationError as e:
-            logger.exception("Validation error occurred: %s", e)
-            return super().payment_presale_render(payment)
-        except KeyError as e:
-            logger.exception("Could not parse payment data: %s", e)
+        except (ValidationError, KeyError) as e:
+            self._log_presale_parse_error(payment, e)
             return super().payment_presale_render(payment)
 
     def _intent_api_args(self, request, payment):
@@ -1665,11 +1954,8 @@ class StripePrzelewy24(Redirector):
                 bank = payment_data.source.p24.bank
             bank = "" if bank is None else bank.replace("_", " ").title()
             return gettext(f"Bank account at {bank}")
-        except ValidationError as e:
-            logger.exception("Validation error occurred: %s", e)
-            return super().payment_presale_render(payment)
-        except KeyError as e:
-            logger.exception("Could not parse payment data: %s", e)
+        except (ValidationError, KeyError) as e:
+            self._log_presale_parse_error(payment, e)
             return super().payment_presale_render(payment)
 
 
