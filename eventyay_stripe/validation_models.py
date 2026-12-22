@@ -13,7 +13,7 @@ class IdealDetails(BaseModel):
 
 
 class BancontactDetails(BaseModel):
-    bankname: str | None = None
+    bank_name: str | None = None
 
 
 class SofortDetails(BaseModel):
