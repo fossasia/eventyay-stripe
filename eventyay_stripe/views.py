@@ -1,12 +1,15 @@
 import hashlib
 import json
 import logging
+import re
 import urllib.parse
+from functools import wraps
 from http import HTTPStatus
 
 import stripe
 from django.contrib import messages
 from django.core import signing
+from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.http import Http404, HttpResponse, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
@@ -39,6 +42,7 @@ from eventyay.helpers.stripe_utils import (
 )
 from eventyay.multidomain.urlreverse import build_absolute_uri, eventreverse
 
+from .logging_utils import extract_safe_stripe_error, log_stripe_api_call, log_structured
 from .models import ReferencedStripeObject
 from .payment import StripeCreditCard, StripeSettingsHolder
 from .tasks import get_domain_for_event, stripe_verify_domain
@@ -52,6 +56,7 @@ def redirect_view(request, *args, **kwargs):
     try:
         data = signing.loads(request.GET.get("data", ""), salt="safe-redirect")
     except signing.BadSignature:
+        log_structured(logger, logging.WARNING, "stripe.redirect.invalid_signature", outcome="bad_signature")
         return HttpResponseBadRequest("Invalid parameter")
 
     if "go" in request.GET:
@@ -80,12 +85,25 @@ def redirect_view(request, *args, **kwargs):
 @scopes_disabled()
 def oauth_return(request, *args, **kwargs):
     if "payment_stripe_oauth_event" not in request.session:
+        log_structured(
+            logger,
+            logging.WARNING,
+            "stripe.oauth.return_failed",
+            outcome="missing_session_event",
+        )
         messages.error(request, _("An error occurred during connecting with Stripe, please try again."))
         return redirect("control:index")
 
     event = get_object_or_404(Event, pk=request.session["payment_stripe_oauth_event"])
 
     if request.GET.get("state") != request.session["payment_stripe_oauth_token"]:
+        log_structured(
+            logger,
+            logging.WARNING,
+            "stripe.oauth.return_failed",
+            event_id=event.pk,
+            outcome="state_mismatch",
+        )
         messages.error(request, _("An error occurred during connecting with Stripe, please try again."))
         return redirect_to_url(
             reverse(
@@ -102,22 +120,42 @@ def oauth_return(request, *args, **kwargs):
             gs.settings.payment_stripe_connect_secret_key or gs.settings.payment_stripe_connect_test_secret_key
         )
         code = request.GET.get("code")
-        data = stripe.OAuth.token(grant_type="authorization_code", code=code)
+        with log_stripe_api_call(logger, "oauth.token", event_id=event.pk):
+            data = stripe.OAuth.token(grant_type="authorization_code", code=code)
         if "error" not in data:
-            account = stripe_object_to_dict(stripe.Account.retrieve(data["stripe_user_id"], api_key=stripe.api_key))
+            with log_stripe_api_call(
+                logger,
+                "account.retrieve",
+                event_id=event.pk,
+                stripe_object_id=data.get("stripe_user_id"),
+            ):
+                account = stripe_object_to_dict(stripe.Account.retrieve(data["stripe_user_id"], api_key=stripe.api_key))
     except stripe.error.StripeError as e:
-        logger.exception("Failed to obtain OAuth token %s", e)
+        log_structured(
+            logger,
+            logging.ERROR,
+            "stripe.oauth.token_failed",
+            event_id=event.pk,
+            **extract_safe_stripe_error(e),
+        )
         messages.error(request, _("An error occurred during connecting with Stripe, please try again."))
     else:
         if "error" not in data and data["livemode"]:
             try:
-                testdata = stripe.OAuth.token(
-                    grant_type="refresh_token",
-                    refresh_token=data["refresh_token"],
-                    client_secret=gs.settings.payment_stripe_connect_test_secret_key,
-                )
+                with log_stripe_api_call(logger, "oauth.token_testmode", event_id=event.pk):
+                    testdata = stripe.OAuth.token(
+                        grant_type="refresh_token",
+                        refresh_token=data["refresh_token"],
+                        client_secret=gs.settings.payment_stripe_connect_test_secret_key,
+                    )
             except stripe.error.StripeError as e:
-                logger.exception("Failed to obtain OAuth token %s", e)
+                log_structured(
+                    logger,
+                    logging.ERROR,
+                    "stripe.oauth.test_token_failed",
+                    event_id=event.pk,
+                    **extract_safe_stripe_error(e),
+                )
                 messages.error(request, _("An error occurred during connecting with Stripe, please try again."))
                 return redirect(
                     reverse(
@@ -127,8 +165,24 @@ def oauth_return(request, *args, **kwargs):
                 )
 
         if "error" in data:
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.oauth.provider_error",
+                event_id=event.pk,
+                error_code=data.get("error"),
+                livemode=False,
+            )
             messages.error(request, _("Stripe returned an error: {}").format(data["error_description"]))
         elif data["livemode"] and "error" in testdata:
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.oauth.provider_error",
+                event_id=event.pk,
+                error_code=testdata.get("error"),
+                livemode=True,
+            )
             messages.error(request, _("Stripe returned an error: {}").format(testdata["error_description"]))
         else:
             messages.success(
@@ -158,11 +212,39 @@ def oauth_return(request, *args, **kwargs):
             else:
                 event.settings.payment_stripe_publishable_test_key = event.settings.payment_stripe_publishable_key
 
-            if request.session.get("payment_stripe_oauth_enable", False):
+            enabled_plugin = bool(request.session.get("payment_stripe_oauth_enable", False))
+            if enabled_plugin:
                 event.settings.payment_stripe__enabled = True
                 del request.session["payment_stripe_oauth_enable"]
+                log_structured(
+                    logger,
+                    logging.INFO,
+                    "stripe.plugin.enabled",
+                    event_id=event.pk,
+                    enabled=True,
+                    source="oauth_connect",
+                )
 
-            stripe_verify_domain.apply_async(args=(event.pk, get_domain_for_event(event)))
+            resulting_enabled = bool(event.settings.get("payment_stripe__enabled", as_type=bool))
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.oauth.connected",
+                event_id=event.pk,
+                livemode=bool(data.get("livemode")),
+                connect_user_id=data.get("stripe_user_id"),
+                merchant_country=account.get("country"),
+                enabled=resulting_enabled,
+            )
+            domain = get_domain_for_event(event)
+            stripe_verify_domain.apply_async(args=(event.pk, domain))
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.task.verify_domain.enqueued",
+                event_id=event.pk,
+                domain=domain,
+            )
 
     return redirect(
         reverse(
@@ -180,7 +262,7 @@ def webhook(request, *args, **kwargs):
     try:
         payload = request.body
         if not payload:
-            logger.exception("Empty payload on webhook")
+            log_structured(logger, logging.WARNING, "stripe.webhook.rejected", outcome="empty_payload")
             return HttpResponse("Empty payload", status=HTTPStatus.BAD_REQUEST)
         event_json = json.loads(payload.decode("utf-8"))
         sig_header = request.META.get("HTTP_STRIPE_SIGNATURE")
@@ -189,17 +271,38 @@ def webhook(request, *args, **kwargs):
         # Verify the event with the Stripe library
         stripe.Webhook.construct_event(payload, sig_header, webhook_secret_key)
     except AttributeError as e:
-        logger.exception("Attribute Error on webhook: %s", e)
+        log_structured(
+            logger,
+            logging.WARNING,
+            "stripe.webhook.rejected",
+            outcome="invalid_signature_header",
+            error_type=type(e).__name__,
+        )
         return HttpResponse("Cannot verify Stripe signature", status=HTTPStatus.BAD_REQUEST)
     except (json.decoder.JSONDecodeError, ValueError) as e:
         # Invalid payload
-        logger.exception("Invalid payload on webhook: %s", e)
+        log_structured(
+            logger,
+            logging.WARNING,
+            "stripe.webhook.rejected",
+            outcome="invalid_payload",
+            error_type=type(e).__name__,
+        )
         return HttpResponse("Invalid payload", status=HTTPStatus.BAD_REQUEST)
     except stripe.error.SignatureVerificationError as e:
         # Invalid signature
-        logger.exception("Stripe error on webhook: %s", e)
+        log_structured(
+            logger,
+            logging.WARNING,
+            "stripe.webhook.rejected",
+            outcome="invalid_signature",
+            **extract_safe_stripe_error(e),
+        )
         return HttpResponse("Invalid Stripe signature", status=HTTPStatus.BAD_REQUEST)
 
+    stripe_event_id = event_json.get("id")
+    stripe_event_type = event_json.get("type")
+    livemode = event_json.get("livemode")
     obj = event_json["data"]["object"]
     if (obj_type := obj["object"]) == "charge":
         func = charge_webhook
@@ -209,6 +312,15 @@ def webhook(request, *args, **kwargs):
         func = charge_webhook
         objid = obj.get("charge")
         if not objid:
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.webhook.ignored",
+                stripe_event_id=stripe_event_id,
+                stripe_event_type=stripe_event_type,
+                object_type=obj_type,
+                outcome="missing_charge_id",
+            )
             return HttpResponse("Unable to detect event", status=HTTPStatus.OK)
         lookup_ids = [objid, obj.get("payment_intent")]
     elif obj_type == "dispute":
@@ -224,7 +336,27 @@ def webhook(request, *args, **kwargs):
         objid = obj["id"]
         lookup_ids = [objid]
     else:
+        log_structured(
+            logger,
+            logging.DEBUG,
+            "stripe.webhook.ignored",
+            stripe_event_id=stripe_event_id,
+            stripe_event_type=stripe_event_type,
+            object_type=obj_type,
+            outcome="unhandled_object_type",
+        )
         return HttpResponse("Not interested in this data type", status=HTTPStatus.OK)
+
+    log_structured(
+        logger,
+        logging.INFO,
+        "stripe.webhook.received",
+        stripe_event_id=stripe_event_id,
+        stripe_event_type=stripe_event_type,
+        object_type=obj_type,
+        object_id=objid,
+        livemode=livemode,
+    )
 
     rso = (
         ReferencedStripeObject.objects.select_related("order", "order__event")
@@ -243,6 +375,16 @@ def webhook(request, *args, **kwargs):
                 )
                 return func(rso.order.event, event_json, objid, rso)
             except ReferencedStripeObject.DoesNotExist:
+                log_structured(
+                    logger,
+                    logging.INFO,
+                    "stripe.webhook.ignored",
+                    stripe_event_id=stripe_event_id,
+                    stripe_event_type=stripe_event_type,
+                    object_type=obj_type,
+                    object_id=objid,
+                    outcome="event_not_detected",
+                )
                 return HttpResponse("Unable to detect event", status=HTTPStatus.OK)
         elif hasattr(request, "event") and func != paymentintent_webhook:
             # This is a legacy integration from back when didn't have ReferencedStripeObject. This can't happen for
@@ -252,6 +394,16 @@ def webhook(request, *args, **kwargs):
 
         # Okay, this is probably not an event that concerns us, maybe other applications talk to the same stripe
         # account
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.webhook.ignored",
+            stripe_event_id=stripe_event_id,
+            stripe_event_type=stripe_event_type,
+            object_type=obj_type,
+            object_id=objid,
+            outcome="event_not_detected",
+        )
         return HttpResponse("Unable to detect event", status=HTTPStatus.OK)
 
 
@@ -267,24 +419,56 @@ SOURCE_TYPES = {
 
 
 def charge_webhook(event, event_json, charge_id, rso):
+    stripe_event_id = event_json.get("id")
+    stripe_event_type = event_json.get("type")
     prov = StripeCreditCard(event)
     prov._init_api()
 
     try:
-        charge = stripe.Charge.retrieve(
-            charge_id,
-            expand=["dispute", "refunds", "payment_intent", "payment_intent.latest_charge"],
-            **prov.api_config,
+        with log_stripe_api_call(logger, "charge.retrieve", event_id=event.pk, stripe_object_id=charge_id):
+            charge = stripe.Charge.retrieve(
+                charge_id,
+                expand=["dispute", "refunds", "payment_intent", "payment_intent.latest_charge"],
+                **prov.api_config,
+            )
+    except stripe.error.StripeError as exc:
+        log_structured(
+            logger,
+            logging.ERROR,
+            "stripe.webhook.charge_retrieve_failed",
+            event_id=event.pk,
+            stripe_event_id=stripe_event_id,
+            stripe_event_type=stripe_event_type,
+            stripe_object_id=charge_id,
+            **extract_safe_stripe_error(exc),
         )
-    except stripe.error.StripeError:
-        logger.exception("Stripe error on webhook. Event data: %s", str(event_json))
         return HttpResponse("Charge not found", status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     metadata = charge["metadata"]
     if "event" not in metadata:
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.webhook.ignored",
+            event_id=event.pk,
+            stripe_event_id=stripe_event_id,
+            stripe_event_type=stripe_event_type,
+            stripe_object_id=charge_id,
+            outcome="missing_event_metadata",
+        )
         return HttpResponse("Event not given in charge metadata", status=HTTPStatus.OK)
 
     if int(metadata["event"]) != event.pk:
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.webhook.ignored",
+            event_id=event.pk,
+            stripe_event_id=stripe_event_id,
+            stripe_event_type=stripe_event_type,
+            stripe_object_id=charge_id,
+            outcome="event_mismatch",
+        )
         return HttpResponse("Not interested in this event", status=HTTPStatus.OK)
 
     if rso and rso.payment:
@@ -297,6 +481,16 @@ def charge_webhook(event, event_json, charge_id, rso):
         try:
             order = event.orders.get(id=metadata["order"])
         except Order.DoesNotExist:
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.webhook.ignored",
+                event_id=event.pk,
+                stripe_event_id=stripe_event_id,
+                stripe_event_type=stripe_event_type,
+                stripe_object_id=charge_id,
+                outcome="order_not_found",
+            )
             return HttpResponse("Order not found", status=HTTPStatus.OK)
         payment = None
 
@@ -343,9 +537,39 @@ def charge_webhook(event, event_json, charge_id, rso):
                 if getattr(charge, "payment_intent", None):
                     payment.info = str(charge.payment_intent)
                 payment.confirm()
+                log_structured(
+                    logger,
+                    logging.INFO,
+                    "stripe.webhook.payment_confirmed",
+                    event_id=event.pk,
+                    order_code=order.code,
+                    payment_id=payment.pk,
+                    stripe_event_id=stripe_event_id,
+                    stripe_object_id=charge_id,
+                )
             except LockTimeoutException:
+                log_structured(
+                    logger,
+                    logging.WARNING,
+                    "stripe.webhook.lock_timeout",
+                    event_id=event.pk,
+                    order_code=order.code,
+                    payment_id=payment.pk,
+                    stripe_event_id=stripe_event_id,
+                    stripe_object_id=charge_id,
+                )
                 return HttpResponse("Lock timeout, please try again.", status=HTTPStatus.SERVICE_UNAVAILABLE)
             except Quota.QuotaExceededException:
+                log_structured(
+                    logger,
+                    logging.WARNING,
+                    "stripe.webhook.quota_exceeded",
+                    event_id=event.pk,
+                    order_code=order.code,
+                    payment_id=payment.pk,
+                    stripe_event_id=stripe_event_id,
+                    stripe_object_id=charge_id,
+                )
                 pass
         if has_refunds:
             known_refunds = [r.info_data.get("id") for r in payment.refunds.all()]
@@ -359,11 +583,20 @@ def charge_webhook(event, event_json, charge_id, rso):
                 )
                 if local.info_data.get("id")
             }
-            refunds_iter = (
-                stripe.Refund.list(charge=charge["id"], limit=100, **prov.api_config).auto_paging_iter()
-                if stripe_object_to_dict(charge["refunds"]).get("has_more")
-                else charge["refunds"]["data"]
-            )
+            if stripe_object_to_dict(charge["refunds"]).get("has_more"):
+                with log_stripe_api_call(
+                    logger,
+                    "refund.list",
+                    event_id=event.pk,
+                    order_code=order.code,
+                    payment_id=payment.pk,
+                    stripe_object_id=charge["id"],
+                ):
+                    refunds_iter = list(
+                        stripe.Refund.list(charge=charge["id"], limit=100, **prov.api_config).auto_paging_iter()
+                    )
+            else:
+                refunds_iter = charge["refunds"]["data"]
             for r in refunds_iter:
                 if local := tracked_refunds.pop(r["id"], None):
                     if r["status"] == "succeeded" and local.state == OrderRefund.REFUND_STATE_TRANSIT:
@@ -424,24 +657,66 @@ def charge_webhook(event, event_json, charge_id, rso):
             OrderPayment.PAYMENT_STATE_CREATED,
         ):
             payment.fail(info=str(charge))
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.webhook.payment_failed",
+                event_id=event.pk,
+                order_code=order.code,
+                payment_id=payment.pk,
+                stripe_event_id=stripe_event_id,
+                stripe_object_id=charge_id,
+            )
 
     return HttpResponse(status=HTTPStatus.OK)
 
 
 def source_webhook(event, event_json, source_id, rso):
+    stripe_event_id = event_json.get("id")
+    stripe_event_type = event_json.get("type")
     prov = StripeCreditCard(event)
     prov._init_api()
     try:
-        src = stripe.Source.retrieve(source_id, **prov.api_config)
-    except stripe.error.StripeError:
-        logger.exception("Stripe error on webhook. Event data: %s" % str(event_json))
+        with log_stripe_api_call(logger, "source.retrieve", event_id=event.pk, stripe_object_id=source_id):
+            src = stripe.Source.retrieve(source_id, **prov.api_config)
+    except stripe.error.StripeError as exc:
+        log_structured(
+            logger,
+            logging.ERROR,
+            "stripe.webhook.source_retrieve_failed",
+            event_id=event.pk,
+            stripe_event_id=stripe_event_id,
+            stripe_event_type=stripe_event_type,
+            stripe_object_id=source_id,
+            **extract_safe_stripe_error(exc),
+        )
         return HttpResponse("Charge not found", status=500)
 
     metadata = src["metadata"]
     if "event" not in metadata:
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.webhook.ignored",
+            event_id=event.pk,
+            stripe_event_id=stripe_event_id,
+            stripe_event_type=stripe_event_type,
+            stripe_object_id=source_id,
+            outcome="missing_event_metadata",
+        )
         return HttpResponse("Event not given in charge metadata", status=HTTPStatus.OK)
 
     if int(metadata["event"]) != event.pk:
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.webhook.ignored",
+            event_id=event.pk,
+            stripe_event_id=stripe_event_id,
+            stripe_event_type=stripe_event_type,
+            stripe_object_id=source_id,
+            outcome="event_mismatch",
+        )
         return HttpResponse("Not interested in this event", status=HTTPStatus.OK)
 
     with transaction.atomic():
@@ -493,10 +768,41 @@ def source_webhook(event, event_json, source_id, rso):
         if go:
             try:
                 prov._charge_source(None, source_id, payment)
-            except PaymentException:
-                logger.exception("Webhook error")
+            except PaymentException as exc:
+                log_structured(
+                    logger,
+                    logging.ERROR,
+                    "stripe.webhook.source_charge_failed",
+                    event_id=event.pk,
+                    order_code=order.code,
+                    payment_id=payment.pk,
+                    stripe_event_id=stripe_event_id,
+                    stripe_object_id=source_id,
+                    error_type=type(exc).__name__,
+                )
+            else:
+                log_structured(
+                    logger,
+                    logging.INFO,
+                    "stripe.webhook.source_charged",
+                    event_id=event.pk,
+                    order_code=order.code,
+                    payment_id=payment.pk,
+                    stripe_event_id=stripe_event_id,
+                    stripe_object_id=source_id,
+                )
         elif src.status == "failed":
             payment.fail(info=str(src))
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.webhook.payment_failed",
+                event_id=event.pk,
+                order_code=order.code,
+                payment_id=payment.pk,
+                stripe_event_id=stripe_event_id,
+                stripe_object_id=source_id,
+            )
         elif src.status == "canceled" and payment.state in (
             OrderPayment.PAYMENT_STATE_PENDING,
             OrderPayment.PAYMENT_STATE_CREATED,
@@ -504,18 +810,49 @@ def source_webhook(event, event_json, source_id, rso):
             payment.info = str(src)
             payment.state = OrderPayment.PAYMENT_STATE_CANCELED
             payment.save()
+            log_structured(
+                logger,
+                logging.INFO,
+                "stripe.webhook.payment_canceled",
+                event_id=event.pk,
+                order_code=order.code,
+                payment_id=payment.pk,
+                stripe_event_id=stripe_event_id,
+                stripe_object_id=source_id,
+            )
 
     return HttpResponse(status=HTTPStatus.OK)
 
 
 def paymentintent_webhook(event, event_json, paymentintent_id, rso):
+    stripe_event_id = event_json.get("id")
+    stripe_event_type = event_json.get("type")
     prov = StripeCreditCard(event)
     prov._init_api()
 
     try:
-        paymentintent = stripe.PaymentIntent.retrieve(paymentintent_id, expand=["latest_charge"], **prov.api_config)
-    except stripe.error.StripeError:
-        logger.exception("Stripe error on webhook. Event data: %s" % str(event_json))
+        with log_stripe_api_call(
+            logger,
+            "payment_intent.retrieve",
+            event_id=event.pk,
+            order_code=rso.order.code,
+            payment_id=rso.payment_id,
+            stripe_object_id=paymentintent_id,
+        ):
+            paymentintent = stripe.PaymentIntent.retrieve(paymentintent_id, expand=["latest_charge"], **prov.api_config)
+    except stripe.error.StripeError as exc:
+        log_structured(
+            logger,
+            logging.ERROR,
+            "stripe.webhook.payment_intent_retrieve_failed",
+            event_id=event.pk,
+            order_code=rso.order.code,
+            payment_id=rso.payment_id,
+            stripe_event_id=stripe_event_id,
+            stripe_event_type=stripe_event_type,
+            stripe_object_id=paymentintent_id,
+            **extract_safe_stripe_error(exc),
+        )
         return HttpResponse("Charge not found", status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     if paymentintent.latest_charge:
@@ -525,10 +862,51 @@ def paymentintent_webhook(event, event_json, paymentintent_id, rso):
 
     if event_json["type"] == "payment_intent.payment_failed":
         rso.payment.fail(info=event_json)
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.webhook.payment_failed",
+            event_id=event.pk,
+            order_code=rso.order.code,
+            payment_id=rso.payment_id,
+            stripe_event_id=stripe_event_id,
+            stripe_object_id=paymentintent_id,
+        )
 
     return HttpResponse(status=HTTPStatus.OK)
 
 
+def _log_permission_denied(resource: str, permission: str):
+    def decorator(view_func):
+        @wraps(view_func)
+        def wrapped(request, *args, **kwargs):
+            def _emit():
+                log_structured(
+                    logger,
+                    logging.WARNING,
+                    "stripe.permission.denied",
+                    event_id=getattr(getattr(request, "event", None), "pk", None),
+                    organizer_id=getattr(getattr(request, "organizer", None), "pk", None),
+                    resource=resource,
+                    permission=permission,
+                    outcome="permission_denied",
+                )
+
+            try:
+                response = view_func(request, *args, **kwargs)
+            except PermissionDenied:
+                _emit()
+                raise
+            if getattr(response, "status_code", None) == HTTPStatus.FORBIDDEN:
+                _emit()
+            return response
+
+        return wrapped
+
+    return decorator
+
+
+@_log_permission_denied("stripe_oauth_disconnect", "can_change_event_settings")
 @event_permission_required("can_change_event_settings")
 def oauth_disconnect(request, **kwargs):
     if request.method != "POST":
@@ -541,6 +919,22 @@ def oauth_disconnect(request, **kwargs):
     del request.event.settings.payment_stripe_connect_user_id
     del request.event.settings.payment_stripe_connect_user_name
     request.event.settings.payment_stripe__enabled = False
+    log_structured(
+        logger,
+        logging.INFO,
+        "stripe.plugin.disabled",
+        event_id=request.event.pk,
+        enabled=False,
+        source="oauth_disconnect",
+    )
+    log_structured(
+        logger,
+        logging.INFO,
+        "stripe.oauth.disconnected",
+        event_id=request.event.pk,
+        organizer_id=request.event.organizer_id,
+        enabled=False,
+    )
     messages.success(request, _("Your Stripe account has been disconnected."))
 
     return redirect_to_url(
@@ -566,8 +960,24 @@ class StripeOrderView(View):
                 # try retrieving order with hash (old method)
                 self.order = request.event.orders.get(code=kwargs["order"])
                 if hashlib.sha1(self.order.secret.lower().encode()).hexdigest() != kwargs["hash"].lower():
+                    log_structured(
+                        logger,
+                        logging.WARNING,
+                        "stripe.order_view.not_found",
+                        event_id=request.event.pk,
+                        order_code=kwargs.get("order"),
+                        outcome="invalid_hash",
+                    )
                     raise Http404("Unknown order") from e
             except Order.DoesNotExist as exc:
+                log_structured(
+                    logger,
+                    logging.WARNING,
+                    "stripe.order_view.not_found",
+                    event_id=request.event.pk,
+                    order_code=kwargs.get("order"),
+                    outcome="order_not_found",
+                )
                 raise Http404("Unknown order") from exc
 
         self.payment = get_object_or_404(self.order.payments, pk=kwargs["payment"], provider__startswith="stripe")
@@ -606,13 +1016,34 @@ class StripeOrderView(View):
 
 @method_decorator(xframe_options_exempt, "dispatch")
 class ReturnView(StripeOrderView, View):
+    _SOURCE_ID_RE = re.compile(r"^src_[A-Za-z0-9]{1,64}$")
+
     def get(self, request, *args, **kwargs):
         prov = self.pprov
         prov._init_api()
+        source_id = request.GET.get("source")
+        safe_source_id = source_id if isinstance(source_id, str) and self._SOURCE_ID_RE.fullmatch(source_id) else None
         try:
-            src = stripe.Source.retrieve(request.GET.get("source"), **prov.api_config)
-        except stripe.error.InvalidRequestError:
-            logger.exception("Could not retrieve source")
+            with log_stripe_api_call(
+                logger,
+                "source.retrieve",
+                event_id=request.event.pk,
+                order_code=self.order.code,
+                payment_id=self.payment.pk,
+                stripe_object_id=safe_source_id,
+            ):
+                src = stripe.Source.retrieve(source_id, **prov.api_config)
+        except stripe.error.InvalidRequestError as exc:
+            log_structured(
+                logger,
+                logging.ERROR,
+                "stripe.return.source_retrieve_failed",
+                event_id=request.event.pk,
+                order_code=self.order.code,
+                payment_id=self.payment.pk,
+                stripe_object_id=safe_source_id,
+                **extract_safe_stripe_error(exc),
+            )
             messages.error(
                 self.request,
                 _(
@@ -623,6 +1054,16 @@ class ReturnView(StripeOrderView, View):
             return redirect_to_url(eventreverse(self.request.event, "presale:event.index"))
 
         if src.client_secret != request.GET.get("client_secret"):
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.return.client_secret_mismatch",
+                event_id=request.event.pk,
+                order_code=self.order.code,
+                payment_id=self.payment.pk,
+                stripe_object_id=src.id,
+                outcome="client_secret_mismatch",
+            )
             messages.error(
                 self.request,
                 _(
@@ -675,6 +1116,15 @@ class ScaView(StripeOrderView, View):
     def get(self, request, *args, **kwargs):
         prov = self.pprov
         prov._init_api()
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.sca.started",
+            event_id=request.event.pk,
+            order_code=self.order.code,
+            payment_id=self.payment.pk,
+            payment_state=self.payment.state,
+        )
 
         # Redirect if payment state is final
         if self.payment.state in (
@@ -700,10 +1150,28 @@ class ScaView(StripeOrderView, View):
     def _get_payment_intent(self, prov, payment_info):
         """Retrieve the PaymentIntent from Stripe."""
         if "id" in payment_info:
+            intent_id = payment_info["id"]
             try:
-                return stripe.PaymentIntent.retrieve(payment_info["id"], expand=["latest_charge"], **prov.api_config)
-            except stripe.error.InvalidRequestError:
-                logger.exception("Could not retrieve payment intent")
+                with log_stripe_api_call(
+                    logger,
+                    "payment_intent.retrieve",
+                    event_id=self.order.event_id,
+                    order_code=self.order.code,
+                    payment_id=self.payment.pk,
+                    stripe_object_id=intent_id,
+                ):
+                    return stripe.PaymentIntent.retrieve(intent_id, expand=["latest_charge"], **prov.api_config)
+            except stripe.error.InvalidRequestError as exc:
+                log_structured(
+                    logger,
+                    logging.ERROR,
+                    "stripe.sca.intent_retrieve_failed",
+                    event_id=self.order.event_id,
+                    order_code=self.order.code,
+                    payment_id=self.payment.pk,
+                    stripe_object_id=intent_id,
+                    **extract_safe_stripe_error(exc),
+                )
         return None
 
     def _needs_additional_action(self, intent):
@@ -752,10 +1220,28 @@ class ScaView(StripeOrderView, View):
 class ScaReturnView(StripeOrderView, View):
     def get(self, request, *args, **kwargs):
         prov = self.pprov
+        log_structured(
+            logger,
+            logging.INFO,
+            "stripe.sca.return_received",
+            event_id=request.event.pk,
+            order_code=self.order.code,
+            payment_id=self.payment.pk,
+            payment_state=self.payment.state,
+        )
 
         try:
             prov._handle_intent_response(request, self.payment)
         except PaymentException as e:
+            log_structured(
+                logger,
+                logging.WARNING,
+                "stripe.sca.return_failed",
+                event_id=request.event.pk,
+                order_code=self.order.code,
+                payment_id=self.payment.pk,
+                error_type=type(e).__name__,
+            )
             messages.error(request, str(e))
 
         self.order.refresh_from_db()
@@ -772,6 +1258,10 @@ class ScaReturnView(StripeOrderView, View):
         return render(request, "plugins/stripe/sca_return.html", ctx)
 
 
+@method_decorator(
+    _log_permission_denied("stripe_organizer_settings", "can_change_organizer_settings"),
+    name="dispatch",
+)
 class OrganizerSettingsFormView(
     DecoupleMixin, OrganizerDetailViewMixin, AdministratorPermissionRequiredMixin, TemplateView
 ):
