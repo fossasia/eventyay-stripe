@@ -215,10 +215,6 @@ def webhook(request, *args, **kwargs):
         func = charge_webhook
         objid = obj["charge"]
         lookup_ids = [objid]
-    elif obj_type == "source":
-        func = source_webhook
-        objid = obj["id"]
-        lookup_ids = [objid]
     elif obj_type == "payment_intent":
         func = paymentintent_webhook
         objid = obj["id"]
@@ -581,9 +577,7 @@ class StripeOrderView(View):
 
     def _redirect_to_order(self):
         # Check if the session secret matches the order secret
-        if self.request.session.get(
-            "payment_stripe_order_secret"
-        ) != self.order.secret and not self.payment.provider.startswith("stripe"):
+        if self.request.session.get("payment_stripe_order_secret") != self.order.secret:
             messages.error(
                 self.request,
                 _(
@@ -607,10 +601,21 @@ class StripeOrderView(View):
 @method_decorator(xframe_options_exempt, "dispatch")
 class ReturnView(StripeOrderView, View):
     def get(self, request, *args, **kwargs):
+        source_id = request.GET.get("source")
+        expected_source_id = (self.payment.info_data or {}).get("id")
+        if not source_id or not expected_source_id or source_id != expected_source_id:
+            messages.error(
+                self.request,
+                _(
+                    "Sorry, there was an error in the payment process. Please check the link "
+                    "in your emails to continue."
+                ),
+            )
+            return redirect_to_url(eventreverse(self.request.event, "presale:event.index"))
         prov = self.pprov
         prov._init_api()
         try:
-            src = stripe.Source.retrieve(request.GET.get("source"), **prov.api_config)
+            src = stripe.Source.retrieve(source_id, **prov.api_config)
         except stripe.error.InvalidRequestError:
             logger.exception("Could not retrieve source")
             messages.error(
