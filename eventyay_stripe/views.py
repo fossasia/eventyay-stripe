@@ -47,6 +47,9 @@ from .utils import stripe_charge_source_type, stripe_object_to_dict
 logger = logging.getLogger(__name__)
 
 
+ALLOWED_REDIRECT_SESSION_KEYS = frozenset()
+
+
 @xframe_options_exempt
 def redirect_view(request, *args, **kwargs):
     try:
@@ -57,7 +60,8 @@ def redirect_view(request, *args, **kwargs):
     if "go" in request.GET:
         if "session" in data:
             for k, v in data["session"].items():
-                request.session[k] = v
+                if k in ALLOWED_REDIRECT_SESSION_KEYS:
+                    request.session[k] = v
         return redirect(data["url"])
     else:
         params = request.GET.copy()
