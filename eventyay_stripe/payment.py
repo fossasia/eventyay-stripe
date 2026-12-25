@@ -1132,10 +1132,11 @@ class BankRedirector(Redirector):
             logger.warning("Could not read the Stripe payment data of payment %s", payment.full_id)
             return None
 
+        details = None
         # The charge is only an ID once the payment data has been shredded, so it has no bank details.
         if isinstance(payment_data.latest_charge, LatestCharge):
             details = payment_data.latest_charge.payment_method_details
-        else:
+        if details is None:
             details = payment_data.source
 
         method_details = getattr(details, self.method, None)

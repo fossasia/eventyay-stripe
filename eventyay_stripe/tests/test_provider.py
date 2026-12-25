@@ -885,6 +885,10 @@ def test_presale_render_shows_the_bank(env, provider_class, method, bank_details
     assert _render_paid_with(event, order, provider_class, {"id": "pi_1", "latest_charge": charge}) == expected
     assert _render_paid_with(event, order, provider_class, {"id": "ch_1", "source": legacy_source}) == expected
 
+    charge_without_details = {"id": "ch_1", "payment_method_details": None}
+    info = {"id": "pi_1", "latest_charge": charge_without_details, "source": legacy_source}
+    assert _render_paid_with(event, order, provider_class, info) == expected
+
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(("provider_class", "method", "bank_details", "expected"), BANK_REDIRECT_PROVIDERS)
