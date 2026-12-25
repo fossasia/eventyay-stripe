@@ -19,7 +19,13 @@ from eventyay.base.settings import GlobalSettingsObject
 from stripe import APIConnectionError, CardError
 
 from eventyay_stripe.models import ReferencedStripeObject
-from eventyay_stripe.payment import StripeCreditCard
+from eventyay_stripe.payment import (
+    StripeBancontact,
+    StripeCreditCard,
+    StripeEPS,
+    StripeIdeal,
+    StripePrzelewy24,
+)
 from eventyay_stripe.views import webhook
 
 
@@ -854,3 +860,52 @@ def test_payment_intent_create_sends_payment_method_types_only_when_supported(en
     assert ("payment_method_types" in captured) is sent
     assert captured["confirmation_method"] == "manual"
     assert captured["return_url"] == "https://example.test/stripe/return"
+
+
+BANK_REDIRECT_PROVIDERS = [
+    pytest.param(StripeIdeal, "ideal", {"bank": "abn_amro"}, "Bank account at Abn Amro", id="ideal"),
+    pytest.param(StripeEPS, "eps", {"bank": "erste_bank"}, "Bank account at Erste Bank", id="eps"),
+    pytest.param(StripePrzelewy24, "p24", {"bank": "santander"}, "Bank account at Santander", id="p24"),
+    pytest.param(StripeBancontact, "bancontact", {"bank_name": "KBC"}, "Bank account at KBC", id="bancontact"),
+]
+
+
+def _render_paid_with(event, order, provider_class, info):
+    payment = order.payments.create(provider=provider_class.identifier, amount=order.total, info=json.dumps(info))
+    return provider_class(event).payment_presale_render(payment)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("provider_class", "method", "bank_details", "expected"), BANK_REDIRECT_PROVIDERS)
+def test_presale_render_shows_the_bank(env, provider_class, method, bank_details, expected):
+    event, order = env
+    charge = {"id": "ch_1", "payment_method_details": {"type": method, method: bank_details}}
+    legacy_source = {"id": "src_1", "type": method, method: bank_details}
+
+    assert _render_paid_with(event, order, provider_class, {"id": "pi_1", "latest_charge": charge}) == expected
+    assert _render_paid_with(event, order, provider_class, {"id": "ch_1", "source": legacy_source}) == expected
+
+    charge_without_details = {"id": "ch_1", "payment_method_details": None}
+    info = {"id": "pi_1", "latest_charge": charge_without_details, "source": legacy_source}
+    assert _render_paid_with(event, order, provider_class, info) == expected
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("provider_class", "method", "bank_details", "expected"), BANK_REDIRECT_PROVIDERS)
+def test_presale_render_without_bank_shows_the_payment_method(
+    env, monkeypatch, provider_class, method, bank_details, expected
+):
+    event, order = env
+    monkeypatch.setattr("stripe.Charge.retrieve", mock.Mock(side_effect=AssertionError("must not call Stripe")))
+    no_bank = dict.fromkeys(bank_details)
+
+    for info in (
+        {"id": "pi_1", "latest_charge": {"id": "ch_1", "payment_method_details": {"type": method, method: no_bank}}},
+        {"id": "pi_1", "latest_charge": {"id": "ch_1", "payment_method_details": {"type": method}}},
+        {"id": "pi_1", "latest_charge": {"id": "ch_1", "payment_method_details": None}},
+        # Shredded payments only keep the ID of the charge.
+        {"id": "pi_1", "latest_charge": "ch_1", "_shredded": True},
+        {"id": "pi_1", "latest_charge": None},
+        {},
+    ):
+        assert _render_paid_with(event, order, provider_class, info) == provider_class.public_name

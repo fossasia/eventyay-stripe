@@ -54,6 +54,7 @@ from .utils import (
     stripe_object_to_dict,
 )
 from .validation_models import (
+    BancontactDetails,
     LatestCharge,
     PaymentInfoData,
     PaymentMethodDetails,
@@ -1121,6 +1122,38 @@ class Redirector(StripeMethod):
         return template.render(context)
 
 
+class BankRedirector(Redirector):
+    """Stripe redirect method for which Stripe reports the bank the customer paid from"""
+
+    def _get_bank_name(self, payment: OrderPayment) -> str | None:
+        try:
+            payment_data = PaymentInfoData(**(payment.info_data or {}))
+        except ValidationError:
+            logger.warning("Could not read the Stripe payment data of payment %s", payment.full_id)
+            return None
+
+        details = None
+        # The charge is only an ID once the payment data has been shredded, so it has no bank details.
+        if isinstance(payment_data.latest_charge, LatestCharge):
+            details = payment_data.latest_charge.payment_method_details
+        if details is None:
+            details = payment_data.source
+
+        method_details = getattr(details, self.method, None)
+        if isinstance(method_details, BancontactDetails):
+            return method_details.bank_name
+        if method_details and method_details.bank:
+            # The other methods report a bank code such as "erste_bank".
+            return method_details.bank.replace("_", " ").title()
+        return None
+
+    def payment_presale_render(self, payment: OrderPayment) -> str:
+        bank = self._get_bank_name(payment)
+        if not bank:
+            return super().payment_presale_render(payment)
+        return gettext("Bank account at {bank}").format(bank=bank)
+
+
 class StripeCreditCard(StripeMethod):
     """Represent Stripe Credit Card payment method"""
 
@@ -1331,7 +1364,7 @@ class StripeCreditCard(StripeMethod):
             return super().payment_presale_render(payment)
 
 
-class StripeIdeal(Redirector):
+class StripeIdeal(BankRedirector):
     """Represents the Stripe Ideal payment method integration."""
 
     identifier = "stripe_ideal"
@@ -1340,31 +1373,6 @@ class StripeIdeal(Redirector):
     method = "ideal"
     explanation = _("iDEAL payment via Stripe")
     redirect_in_widget_allowed = False
-
-    def payment_presale_render(self, payment: OrderPayment) -> str:
-        pi = payment.info_data or {}
-        bank = None
-        try:
-            payment_data = PaymentInfoData(**pi)  # Validate the payment info data
-            if payment_data.latest_charge:
-                latest_charge = payment_data.latest_charge
-                if isinstance(latest_charge, str):
-                    latest_charge = stripe.Charge.retrieve(latest_charge, **self.api_config)
-                if latest_charge.payment_method_details:
-                    payment_method_details = payment_data.latest_charge.payment_method_details
-                    if payment_method_details.ideal:
-                        bank = payment_method_details.ideal.bank
-            elif payment_data.source:
-                bank = payment_data.source.ideal.bank
-            else:
-                bank = None
-            bank = "" if bank is None else bank.replace("_", " ").title()
-        except ValidationError as e:
-            logger.exception("Validation error occurred: %s", e)
-            return super().payment_presale_render(payment)
-        except KeyError as e:
-            logger.exception("Could not parse payment data: %s", e)
-            return super().payment_presale_render(payment)
 
 
 class StripeAlipay(Redirector):
@@ -1378,7 +1386,7 @@ class StripeAlipay(Redirector):
     confirmation_method = "automatic"
 
 
-class StripeBancontact(Redirector):
+class StripeBancontact(BankRedirector):
     """Represents the Stripe Bancontact payment method integration."""
 
     identifier = "stripe_bancontact"
@@ -1425,29 +1433,6 @@ class StripeBancontact(Redirector):
             request.session["payment_stripe_bancontact_account"] = form.cleaned_data["account"]
             return True
         return False
-
-    def payment_presale_render(self, payment: OrderPayment) -> str:
-        pi = payment.info_data or {}
-        bank = None
-        try:
-            payment_data = PaymentInfoData(**pi)  # validate
-            if payment_data.latest_charge and payment_data.latest_charge.payment_method_details:
-                payment_method_details = payment_data.latest_charge.payment_method_details
-                if payment_method_details.bankcontact:
-                    bank = payment_method_details.bankcontact.bank_name
-            elif payment_data.source:
-                bank = payment_data.source.bankcontact.bank_name
-
-            if not bank:
-                logger.error("Could not parse payment data")
-                return super().payment_presale_render(payment)
-            return gettext(f"Bank account at {bank}")
-        except ValidationError as e:
-            logger.exception("Validation error occurred: %s", e)
-            return super().payment_presale_render(payment)
-        except KeyError as e:
-            logger.exception("Could not parse payment data %s", e)
-            return super().payment_presale_render(payment)
 
     def _intent_api_args(self, request, payment):
         return {
@@ -1545,7 +1530,7 @@ class StripeSofort(StripeMethod):
                 del request.session[f"payment_stripe_{self.method}_bank_country"]
 
 
-class StripeEPS(Redirector):
+class StripeEPS(BankRedirector):
     """Represents the Stripe EPS payment method integration"""
 
     identifier = "stripe_eps"
@@ -1585,30 +1570,6 @@ class StripeEPS(Redirector):
             return True
         return False
 
-    def payment_presale_render(self, payment: OrderPayment) -> str:
-        pi = payment.info_data or {}
-        bank = None
-        try:
-            payment_data = PaymentInfoData(**pi)  # Validate the payment info data
-            if payment_data.latest_charge and payment_data.latest_charge.payment_method_details:
-                payment_method_details = pi.latest_charge.payment_method_details
-                if payment_method_details.eps:
-                    bank = payment_method_details.eps.bank
-            elif pi.source and pi.source.eps:
-                bank = pi.source.eps.bank
-            else:
-                bank = ""
-            bank = "" if bank is None else bank.replace("_", " ").title()
-
-            return gettext(f"Bank account at {bank}")
-
-        except ValidationError as e:
-            logger.exception("Validation error occurred: %s", e)
-            return super().payment_presale_render(payment)
-        except KeyError as e:
-            logger.exception("Could not parse payment data: %s", e)
-            return super().payment_presale_render(payment)
-
     def _intent_api_args(self, request, payment):
         return {
             "payment_method_data": {
@@ -1635,7 +1596,7 @@ class StripeMultibanco(Redirector):
         return {"payment_method_data": {"type": "multibanco", "billing_details": {"email": payment.order.email}}}
 
 
-class StripePrzelewy24(Redirector):
+class StripePrzelewy24(BankRedirector):
     """Represents the Stripe Przelewy24 payment method integration"""
 
     identifier = "stripe_przelewy24"
@@ -1651,26 +1612,6 @@ class StripePrzelewy24(Redirector):
 
     def _intent_api_args(self, request, payment):
         return {"payment_method_data": {"type": "p24", "billing_details": {"email": payment.order.email}}}
-
-    def payment_presale_render(self, payment: OrderPayment) -> str:
-        pi = payment.info_data or {}
-        bank = None
-        try:
-            payment_data = PaymentInfoData(**pi)  # Validate the payment info data
-            if payment_data.latest_charge and payment_data.latest_charge.payment_method_details:
-                payment_method_details = payment_data.latest_charge
-                if payment_method_details.p24:
-                    bank = payment_method_details.p24.bank
-            elif payment_data.source:
-                bank = payment_data.source.p24.bank
-            bank = "" if bank is None else bank.replace("_", " ").title()
-            return gettext(f"Bank account at {bank}")
-        except ValidationError as e:
-            logger.exception("Validation error occurred: %s", e)
-            return super().payment_presale_render(payment)
-        except KeyError as e:
-            logger.exception("Could not parse payment data: %s", e)
-            return super().payment_presale_render(payment)
 
 
 class StripeSwish(Redirector):
