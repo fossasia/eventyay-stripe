@@ -1040,6 +1040,7 @@ class StripeMethod(BasePaymentProvider):
             r = stripe.Refund.create(
                 charge=chargeid,
                 amount=self._get_amount(refund),
+                idempotency_key=f"order-refund-{refund.pk}",
                 **self.api_config,
                 **refund_connect_args,
             )
