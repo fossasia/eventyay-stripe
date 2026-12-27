@@ -776,7 +776,7 @@ class StripeMethod(BasePaymentProvider):
             payment.info = str(intent)
             payment.state = OrderPayment.PAYMENT_STATE_CREATED
             payment.save()
-            self._confirm_intent(request, payment)
+            return self._confirm_intent(request, payment)
         elif intent.status == "succeeded" and intent.latest_charge.paid:
             try:
                 payment.info = str(intent)
@@ -904,8 +904,7 @@ class StripeMethod(BasePaymentProvider):
                 defaults={"order": payment.order, "payment": payment},
             )
             # redirect payment by intent status
-            self._redirect_payment(intent, request, payment)
-            return None
+            return self._redirect_payment(intent, request, payment)
 
     def _confirm_intent(self, request, payment):
         """Confirm the Payment Intent"""
@@ -932,7 +931,7 @@ class StripeMethod(BasePaymentProvider):
             payment.info = str(intent)
             payment.save()
 
-            self._handle_intent_response(request, payment)
+            return self._handle_intent_response(request, payment)
         except stripe.error.CardError as e:
             if e.json_body:
                 err = e.json_body["error"]
@@ -1232,7 +1231,7 @@ class StripeCreditCard(StripeMethod):
             ReferencedStripeObject.objects.get_or_create(
                 reference=intent.id, defaults={"order": payment.order, "payment": payment}
             )
-            self._redirect_payment(intent, request, payment)
+            return self._redirect_payment(intent, request, payment)
 
     def _confirm_intent(self, request, payment):
         self._init_api()
@@ -1258,7 +1257,7 @@ class StripeCreditCard(StripeMethod):
             payment.info = str(intent)
             payment.save()
 
-            self._handle_intent_response(request, payment)
+            return self._handle_intent_response(request, payment)
         except stripe.error.CardError as e:
             err = e.json_body["error"] if e.json_body else {"message": str(e)}
             logger.exception("Stripe error: %s", err)
