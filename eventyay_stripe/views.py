@@ -741,9 +741,14 @@ class ScaView(StripeOrderView, View):
 
     def _complete_payment(self, request, prov, intent):
         try:
-            prov._handle_intent_response(request, self.payment, intent)
+            url = prov._handle_intent_response(request, self.payment, intent)
         except PaymentException as e:
             messages.error(request, str(e))
+        else:
+            # Confirming the intent can ask for another action. In any other case the URL is
+            # this page again, for an action it cannot show, and would redirect forever.
+            if url and intent.status == "requires_confirmation":
+                return redirect(url)
 
         return self._redirect_to_order()
 

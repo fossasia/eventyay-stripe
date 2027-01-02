@@ -20,7 +20,7 @@ from stripe import APIConnectionError, CardError
 
 from eventyay_stripe.models import ReferencedStripeObject
 from eventyay_stripe.payment import StripeCreditCard, StripeIdeal
-from eventyay_stripe.views import webhook
+from eventyay_stripe.views import ScaView, webhook
 
 
 @pytest.fixture
@@ -386,6 +386,46 @@ def test_execute_payment_returns_redirect_when_confirmation_requires_action(env,
 
     assert provider.execute_payment(request, payment) == "https://example.test/plugins:eventyay_stripe:sca"
     assert retrieved == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("provider_class", [StripeCreditCard, StripeIdeal])
+@pytest.mark.parametrize(
+    "statuses, next_action, expected_url",
+    [
+        # Confirming asks for another action
+        (["requires_confirmation", "requires_action"], "use_stripe_sdk", "plugins:eventyay_stripe:sca"),
+        # The page cannot show this action, so sending the buyer back to it would never end
+        (["requires_action"], "multibanco_display_details", "presale:event.order"),
+    ],
+)
+def test_sca_view_redirects_again_only_after_confirming(
+    env, factory, monkeypatch, provider_class, statuses, next_action, expected_url
+):
+    event, order = env
+    intents = [
+        stripe.PaymentIntent.construct_from(
+            {"id": MockedPaymentintent.id, "status": status, "next_action": {"type": next_action}}, "sk_test_123"
+        )
+        for status in statuses
+    ]
+    monkeypatch.setattr("stripe.PaymentIntent.confirm", lambda *args, **kwargs: intents[-1])
+    monkeypatch.setattr("stripe.PaymentIntent.retrieve", lambda *args, **kwargs: intents.pop(0))
+    for name in ("payment.build_absolute_uri", "views.eventreverse"):
+        monkeypatch.setattr(f"eventyay_stripe.{name}", lambda event, urlname, kwargs=None: f"/{urlname}")
+    provider = provider_class(event)
+    view = ScaView()
+    view.request = factory.get("/")
+    view.request.event = event
+    view.request.session = {}
+    view.order = order
+    view.pprov = provider
+    view.payment = order.payments.create(
+        provider=provider.identifier, amount=order.total, info=json.dumps({"id": MockedPaymentintent.id})
+    )
+
+    assert view.get(view.request).url == f"/{expected_url}"
+    assert intents == []
 
 
 @pytest.mark.django_db
