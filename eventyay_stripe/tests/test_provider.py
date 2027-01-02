@@ -19,8 +19,8 @@ from eventyay.base.settings import GlobalSettingsObject
 from stripe import APIConnectionError, CardError
 
 from eventyay_stripe.models import ReferencedStripeObject
-from eventyay_stripe.payment import StripeCreditCard
-from eventyay_stripe.views import webhook
+from eventyay_stripe.payment import StripeCreditCard, StripeIdeal
+from eventyay_stripe.views import ScaView, webhook
 
 
 @pytest.fixture
@@ -318,6 +318,114 @@ def test_perform_failed(env, factory, monkeypatch):
         prov.execute_payment(req, payment)
     order.refresh_from_db()
     assert order.status == Order.STATUS_PENDING
+
+
+def _checkout_request(factory, provider_class):
+    request = factory.post("/")
+    if provider_class is StripeCreditCard:
+        request.session = {"payment_stripe_card_payment_method_id": "pm_189fTT2eZvKYlo2CvJKzEzeu"}
+    else:
+        request.session = {"payment_stripe_ideal_payment_method_id": None}
+    return request
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("provider_class", [StripeCreditCard, StripeIdeal])
+@pytest.mark.parametrize(
+    "status, expected_url",
+    [("requires_action", "https://example.test/plugins:eventyay_stripe:sca"), ("succeeded", None)],
+)
+def test_execute_payment_returns_redirect_only_when_action_is_required(
+    env, factory, monkeypatch, provider_class, status, expected_url
+):
+    event, order = env
+    intent = MockedPaymentintent()
+    intent.status = status
+    monkeypatch.setattr(intent.charges.data[0], "paid", True)
+    monkeypatch.setattr("stripe.PaymentIntent.create", lambda **kwargs: intent)
+    monkeypatch.setattr(
+        "eventyay_stripe.payment.build_absolute_uri",
+        lambda event, urlname, kwargs=None: f"https://example.test/{urlname}",
+    )
+    provider = provider_class(event)
+    payment = order.payments.create(provider=provider.identifier, amount=order.total)
+
+    assert provider.execute_payment(_checkout_request(factory, provider_class), payment) == expected_url
+
+    payment.refresh_from_db()
+    if expected_url:
+        assert payment.state == OrderPayment.PAYMENT_STATE_CREATED
+    else:
+        assert payment.state == OrderPayment.PAYMENT_STATE_CONFIRMED
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("provider_class", [StripeCreditCard, StripeIdeal])
+def test_execute_payment_returns_redirect_when_confirmation_requires_action(env, factory, monkeypatch, provider_class):
+    event, order = env
+
+    def intent_with(status):
+        # str(intent) is saved as the payment info, and the ID is read back from it
+        return stripe.PaymentIntent.construct_from({"id": MockedPaymentintent.id, "status": status}, "sk_test_123")
+
+    confirmed = intent_with("requires_action")
+    monkeypatch.setattr("stripe.PaymentIntent.retrieve", lambda *args, **kwargs: retrieved.pop(0))
+    monkeypatch.setattr("stripe.PaymentIntent.confirm", lambda *args, **kwargs: confirmed)
+    monkeypatch.setattr(
+        "eventyay_stripe.payment.build_absolute_uri",
+        lambda event, urlname, kwargs=None: f"https://example.test/{urlname}",
+    )
+    # First the saved intent, then the same intent after it was confirmed
+    retrieved = [intent_with("requires_confirmation"), confirmed]
+    provider = provider_class(event)
+    payment = order.payments.create(
+        provider=provider.identifier, amount=order.total, info=json.dumps({"id": MockedPaymentintent.id})
+    )
+    request = factory.post("/")
+    request.session = {}
+
+    assert provider.execute_payment(request, payment) == "https://example.test/plugins:eventyay_stripe:sca"
+    assert retrieved == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("provider_class", [StripeCreditCard, StripeIdeal])
+@pytest.mark.parametrize(
+    "statuses, next_action, expected_url",
+    [
+        # Confirming asks for another action
+        (["requires_confirmation", "requires_action"], "use_stripe_sdk", "plugins:eventyay_stripe:sca"),
+        # The page cannot show this action, so sending the buyer back to it would never end
+        (["requires_action"], "multibanco_display_details", "presale:event.order"),
+    ],
+)
+def test_sca_view_redirects_again_only_after_confirming(
+    env, factory, monkeypatch, provider_class, statuses, next_action, expected_url
+):
+    event, order = env
+    intents = [
+        stripe.PaymentIntent.construct_from(
+            {"id": MockedPaymentintent.id, "status": status, "next_action": {"type": next_action}}, "sk_test_123"
+        )
+        for status in statuses
+    ]
+    monkeypatch.setattr("stripe.PaymentIntent.confirm", lambda *args, **kwargs: intents[-1])
+    monkeypatch.setattr("stripe.PaymentIntent.retrieve", lambda *args, **kwargs: intents.pop(0))
+    for name in ("payment.build_absolute_uri", "views.eventreverse"):
+        monkeypatch.setattr(f"eventyay_stripe.{name}", lambda event, urlname, kwargs=None: f"/{urlname}")
+    provider = provider_class(event)
+    view = ScaView()
+    view.request = factory.get("/")
+    view.request.event = event
+    view.request.session = {}
+    view.order = order
+    view.pprov = provider
+    view.payment = order.payments.create(
+        provider=provider.identifier, amount=order.total, info=json.dumps({"id": MockedPaymentintent.id})
+    )
+
+    assert view.get(view.request).url == f"/{expected_url}"
+    assert intents == []
 
 
 @pytest.mark.django_db
